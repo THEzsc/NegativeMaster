@@ -124,7 +124,7 @@ def analyze_frame(lin, params, respect_finishing=False):
     namespace = SimpleNamespace(**opts)
     def midpoint(rgb):
         if respect_finishing:
-            finish = SimpleNamespace(**dict(params, sharpen=0, denoise=0))
+            finish = SimpleNamespace(**dict(params, sharpen=0, denoise=0, luma_denoise=0))
             rgb = decast._tone_curve(rgb, 1, params.get('contrast', 0)) if not is_nd else rgb
             rgb = decast.apply_finishing(rgb, finish)
         return _midpoint(rgb)

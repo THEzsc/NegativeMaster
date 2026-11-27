@@ -391,6 +391,7 @@ def create_sheet_blueprint(make_opts, read_xml, settings_file, get_start_dirs):
         original_side = getattr(opts, '_preview_original_side', max(lin.shape[:2]))
         lin = decast._resize_long_edge(lin, 2560)
         scale = max(lin.shape[:2]) / original_side
+        opts.detail_scale = scale
         if getattr(opts, "denoise", 0):
             opts.denoise = max(0, round(opts.denoise * scale))
         if getattr(opts, "sharpen_radius", 0):

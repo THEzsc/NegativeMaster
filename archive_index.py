@@ -217,7 +217,7 @@ def image_preview(path, make_opts=None, read_xml=None, settings_file=None):
             opts.preview_max_side = 960
             linear, _ = decast.load_image(str(path), opts)
             linear = decast._resize_long_edge(linear, 960)
-            opts.denoise = 0
+            opts.denoise = opts.luma_denoise = 0
             opts.sharpen_radius = max(1, getattr(opts, 'sharpen_radius', 0) *
                 min(1, 960 / getattr(opts, '_preview_original_side', 960)))
             output = decast.convert_negative(linear, opts)
@@ -258,7 +258,7 @@ def raw_preview(path, make_opts=None, read_xml=None, settings_file=None):
             if scale < 1:
                 size = (round(linear.shape[1]*scale), round(linear.shape[0]*scale))
                 linear = np.stack([np.asarray(Image.fromarray(linear[...,c]).resize(size, Image.Resampling.BOX)) for c in range(3)], axis=-1)
-            opts.denoise = 0  # A browsing preview does not need costly detail processing.
+            opts.denoise = opts.luma_denoise = 0  # A browsing preview does not need costly detail processing.
             opts.sharpen_radius = max(1, opts.sharpen_radius * scale)
             output = decast.convert_negative(linear, opts)
             return Image.fromarray((np.clip(output, 0, 1)*255+.5).astype('uint8'))

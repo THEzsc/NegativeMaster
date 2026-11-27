@@ -60,7 +60,7 @@ PRESET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "presets")
 # 预设里保存的键（只存「色调相关」参数，不存输入输出路径等）
 PRESET_KEYS = ("black_pct", "white_pct", "wb", "gamma", "contrast",
                "saturation", "temp", "tint", "sharpen", "sharpen_radius",
-               "denoise", "mode",
+               "denoise", "luma_denoise", "mode",
                # LR 风格精调（曝光/高光阴影/白黑场、曲线、HSL、鲜艳度、晕影）
                "exposure", "highlights", "shadows", "whites", "blacks",
                "curve", "curve_r", "curve_g", "curve_b",
@@ -199,7 +199,7 @@ def load_image(path, args):
 
 
 # --------------------------------------------------------------------------- #
-# 降噪：色度降噪（只糊颜色噪声，保留亮度细节 -> 去彩色颗粒不掉锐度）
+# 明度与色度降噪
 # --------------------------------------------------------------------------- #
 def _box1d(x, r, axis):
     k = 2 * r + 1
@@ -270,6 +270,41 @@ def chroma_denoise(P, radius):
     B2 = Y + Pb
     G2 = (Y - 0.299 * R2 - 0.114 * B2) / 0.587
     return np.clip(np.stack([R2, G2, B2], axis=-1), 0.0, 1.0)
+
+
+def luminance_denoise(P, amount, scale=1.0):
+    """按局部亮度方差抑制颗粒，减少轮廓处的模糊。amount 范围为 0–100。"""
+    amount = float(amount or 0)
+    if not np.isfinite(amount) or amount <= 0:
+        return P
+    support = 2.0 * float(np.clip(scale, 0.0, 1.0))
+    if support <= 0:
+        return P
+    radius = max(1, int(np.floor(support + 0.5)))
+    strength = min(amount, 100.0) / 100.0 * min(support, 1.0)
+    noise_variance = 0.05 ** 2
+    result = np.empty_like(P)
+
+    # Process strips with overlapping neighborhoods to bound full-resolution RAM.
+    height = P.shape[0]
+    for start in range(0, height, 256):
+        stop = min(start + 256, height)
+        halo_start = max(start - radius, 0)
+        halo_stop = min(stop + radius, height)
+        interior = slice(start - halo_start, stop - halo_start)
+        tile = P[halo_start:halo_stop]
+        luma = (tile @ LUMA_W.astype(P.dtype)).astype(np.float64)
+        mean = box_blur(luma, radius)[interior]
+        mean_square = box_blur(luma * luma, radius)[interior]
+        variance = np.maximum(mean_square - mean * mean, 0.0)
+        weight = strength * noise_variance / (variance + noise_variance)
+        delta = ((mean - luma[interior]) * weight).astype(P.dtype)
+        center = tile[interior]
+        # A common RGB offset keeps color differences constant, even near saturation.
+        delta = np.clip(delta, -center.min(axis=2), 1.0 - center.max(axis=2))
+        result[start:stop] = center + delta[..., None]
+
+    return result
 
 
 def apply_temp_tint(P, temp, tint):
@@ -1448,7 +1483,7 @@ def convert_base(lin, args):
 
 def apply_finishing(P, args, vin_rect=None):
     """管线后半（轻活，LR 精调）：曝光/高光阴影/白黑场 → 曲线
-    → HSL/鲜艳度 → 饱和度 → 锐化 → 色度降噪 → 晕影。
+    → HSL/鲜艳度 → 饱和度 → 明度降噪 → 锐化 → 色度降噪 → 晕影。
 
     输入是 convert_base 的输出（或其缓存），全程不改写传入数组，
     所以缓存的 base 可以反复复用。黑白模式跳过 单通道曲线/HSL/
@@ -1475,6 +1510,9 @@ def apply_finishing(P, args, vin_rect=None):
         P = saturation_adjust(P, getattr(args, "saturation", 1.0))
 
     P = np.clip(P, 0.0, 1.0)
+
+    P = luminance_denoise(P, getattr(args, "luma_denoise", 0.0),
+                          getattr(args, "detail_scale", 1.0))
 
     # 锐化：只锐化亮度，不碰色度
     P = unsharp_luma(P, getattr(args, "sharpen", 0.0),
@@ -1831,6 +1869,8 @@ def main():
                     help="水平/垂直翻转，默认 none")
     ap.add_argument("--denoise", type=float, default=0,
                     help="色度降噪半径(像素)，去彩色颗粒不掉锐度，建议 2~4，默认 0")
+    ap.add_argument("--luma-denoise", type=float, default=0,
+                    help="明度降噪强度 0~100，保留颜色差异，默认 0")
     ap.add_argument("--raw-denoise", action="store_true",
                     help="RAW 阶段再开 FBDD 降噪（更干净但稍慢）")
 

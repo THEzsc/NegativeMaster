@@ -53,6 +53,7 @@ def render_detail(body, gui):
         if params.get('sharpen_radius'):
             params['sharpen_radius'] = max(1, float(params['sharpen_radius']) * scale)
         opts = gui.make_opts(params)
+        opts.detail_scale = scale
         # Match the normal preview: use crop for statistics, leave display clipping to Swift.
         opts.crop = 0
         opts.crop_rect = None

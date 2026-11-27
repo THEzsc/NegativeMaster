@@ -53,7 +53,7 @@ DEFAULTS = dict(
     crop=0.0, crop_rect=None, base_rect=None, margin=0.0,
     black_pct=0.5, white_pct=99.7,
     wb="gray", gamma=1.8, contrast=0.08, saturation=1.0,
-    denoise=0.0, rotate=0, flip="none", level_angle=0.0,
+    denoise=0.0, luma_denoise=0.0, rotate=0, flip="none", level_angle=0.0,
     negadoctor=False, nd_gamma=2.4, nd_exposure=1.0,
     nd_dmax=2.046, nd_offset=-0.05, nd_black=0.0755, nd_softclip=0.75,
     mode="color", temp=0.0, tint=0.0,
@@ -408,6 +408,7 @@ def api_render():
         params["sharpen_radius"] = max(
             1.0, float(params["sharpen_radius"]) * CACHE["scale"])
     opts = make_opts(params)
+    opts.detail_scale = CACHE["scale"]
     # 预览显示整幅（方便拖裁切框定位），但色阶/白平衡只用框内区域算，
     # 这样框里看到的颜色就是最终裁切后的效果
     opts.crop = 0.0
@@ -1526,8 +1527,10 @@ input[type=range]:hover::-moz-range-thumb {
 
 
   <details class="sec" open><summary>降噪 / 锐化 / 晕影</summary><div class="bd">
-    <label class="row">色度降噪 <span class="v" id="vdenoise"></span></label>
+    <label class="row" for="denoise">色度降噪 <span class="v" id="vdenoise"></span></label>
     <input type="range" id="denoise" min="0" max="12" step="1">
+    <label class="row" for="luma_denoise">明度降噪 <span class="v" id="vluma_denoise"></span></label>
+    <input type="range" id="luma_denoise" min="0" max="100" step="1">
     <label class="row">锐化 <span class="v" id="vsharpen"></span></label>
     <input type="range" id="sharpen" min="0" max="3" step="0.1">
     <label class="row">晕影 <span class="v" id="vvignette"></span></label>
@@ -1665,7 +1668,7 @@ input[type=range]:hover::-moz-range-thumb {
 <script>
 const HJ={"Content-Type":"application/json"};
 const D={crop:0,black_pct:0.5,white_pct:99.7,wb:"gray",gamma:1.8,contrast:0.08,
-  saturation:1.0,denoise:0,rotate:0,flip:"h",level_angle:0,raw_denoise:false,use_match:false,
+  saturation:1.0,denoise:0,luma_denoise:0,rotate:0,flip:"h",level_angle:0,raw_denoise:false,use_match:false,
   negadoctor:false,nd_gamma:2.4,nd_exposure:1.0,
   mode:"color",input_gamma:"srgb",temp:0,tint:0,sharpen:0,sharpen_radius:2.0,wb_point:null,wb_rect:null,
   film_base_rect:null,shadow_rect:null,highlight_rect:null,
@@ -1674,13 +1677,13 @@ const D={crop:0,black_pct:0.5,white_pct:99.7,wb:"gray",gamma:1.8,contrast:0.08,
 const dclone=o=>JSON.parse(JSON.stringify(o));  // D 里有嵌套对象，复制要用深拷贝
 // 预设只保存这套「色调类」键（与 decast.PRESET_KEYS 一致）
 const PKEYS=["black_pct","white_pct","wb","gamma","contrast","saturation",
-  "temp","tint","sharpen","sharpen_radius","denoise","mode",
+  "temp","tint","sharpen","sharpen_radius","denoise","luma_denoise","mode",
   "exposure","highlights","shadows","whites","blacks",
   "curve","curve_r","curve_g","curve_b","hsl","vibrance","vignette"];
 let P=dclone(D), curFile=null, fmt="tif", timer=null, loaded=false;
 let geometrySource="manual", lastAutoSummary="";
 const $=id=>document.getElementById(id);
-const SL=["gamma","contrast","saturation","denoise","sharpen","black_pct","white_pct","temp","tint",
+const SL=["gamma","contrast","saturation","denoise","luma_denoise","sharpen","black_pct","white_pct","temp","tint",
   "exposure","highlights","shadows","whites","blacks","vibrance","vignette",
   "nd_gamma","nd_exposure"];
 

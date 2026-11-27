@@ -17,7 +17,7 @@ The repository includes two front ends over the same processing idea:
 - Crop tools, rotation, mirroring, auto frame detection, auto straighten (deskew), and aspect presets.
 - Box-based white balance sampling that averages the selected area to reduce grain/noise error.
 - darktable-negadoctor-style guided sampling (optional): box-select the film base (mask removal), a shadow region (black point), and a highlight region (white point) to override the automatic per-channel levels. Falls back to the automatic path when left unset.
-- Lightroom-style finishing controls: exposure, highlights, shadows, whites, blacks, curves, HSL, vibrance, vignette, sharpening, and chroma denoise.
+- Lightroom-style finishing controls: exposure, highlights, shadows, whites, blacks, curves, HSL, vibrance, vignette, sharpening, and independent chroma and luminance denoise.
 - Histogram matching against a reference positive scan.
 - 16-bit TIFF and JPEG export, with batch export in the UI.
 - Per-image parameter memory, reusable presets, and selective synchronization with durable batch undo.
@@ -288,6 +288,7 @@ This makes the core inversion predictable and keeps color correction separate fr
 | `--contrast` | S-curve contrast, -1 to 1 | `0.08` |
 | `--saturation` | Saturation multiplier | `1.0` |
 | `--denoise R` | Chroma denoise radius in pixels | `0` |
+| `--luma-denoise AMOUNT` | Edge-aware luminance denoise strength, 0–100 | `0` |
 | `--raw-denoise` | Enable RAW FBDD denoise | off |
 | `--match PATH` | Match tone/color to a reference image | none |
 | `--format` | `tif`, `png`, or `jpg` | `tif` |

@@ -121,6 +121,7 @@ struct WorkbenchInspector: View {
       number("sharpen", "锐化强度", 0...3, 0.05)
       number("sharpen_radius", "锐化半径", 0.5...5, 0.1)
       number("denoise", "色度降噪", 0...12, 1)
+      number("luma_denoise", "明度降噪", 0...100, 1)
       Toggle("RAW 解码降噪", isOn: boolBinding("raw_denoise"))
     }
     DevelopPanel("效果", id: "effects") {

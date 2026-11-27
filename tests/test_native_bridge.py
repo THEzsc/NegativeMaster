@@ -329,8 +329,32 @@ class NativeBridgeTests(unittest.TestCase):
         self.assertNotEqual(linear['bytes'],basic['bytes'])
         nd=self.call('render',dict(path=str(self.photo),params=dict(self.defaults,negadoctor=True)))
         self.assertNotEqual(nd['bytes'],basic['bytes'])
+    def test_luminance_denoise_reaches_black_and_white_preview_and_export(self):
+        # A fine luminance pattern on both sides of a much stronger edge.
+        y, x = np.indices((90, 120))
+        luma = np.where(x < 60, 86, 162) + ((x + y) % 2 * 2 - 1) * 3
+        source = self.dir / 'luminance-grain.png'
+        Image.fromarray(luma.astype(np.uint8)).convert('RGB').save(source)
+        params = dict(self.defaults, mode='bw', input_gamma='linear', flip='none',
+                      black_pct=0, white_pct=100, gamma=1, contrast=0)
+        disabled = self.call('render', dict(path=str(source), params=params))
+        params['luma_denoise'] = 70
+        enabled = self.call('render', dict(path=str(source), params=params))
+        before = np.asarray(self.image(disabled), dtype=float)
+        after = np.asarray(self.image(enabled), dtype=float)
+        self.assertLess(after[10:-10, 10:50, 0].std(), .7 * before[10:-10, 10:50, 0].std())
+
+        target = self.dir / 'luminance-grain-export.png'
+        self.call('export', dict(path=str(source), params=params, out=str(target), bits=8))
+        with Image.open(target) as im:
+            pixels = np.asarray(im, dtype=float)
+        np.testing.assert_array_equal(pixels[..., 0], pixels[..., 1])
+        np.testing.assert_array_equal(pixels[..., 1], pixels[..., 2])
+        self.assertLess(pixels[10:-10, 10:50, 0].std(), .7 * before[10:-10, 10:50, 0].std())
+        self.assertGreater(pixels[:, 58, 0].mean() - pixels[:, 61, 0].mean(), 150)
+
     def test_03_adjustments_sidecar_roundtrip(self):
-        params=dict(self.defaults,crop_rect=[.1,.15,.9,.85],temp=12,curve_b=[[0,0],[1,.9]])
+        params=dict(self.defaults,crop_rect=[.1,.15,.9,.85],temp=12,curve_b=[[0,0],[1,.9]],luma_denoise=35)
         before=hashlib.sha256(self.photo.read_bytes()).digest()
         self.call('save',dict(path=str(self.photo),params=params,sidecar=True))
         loaded=self.call('adjustments',dict(path=str(self.photo)))
