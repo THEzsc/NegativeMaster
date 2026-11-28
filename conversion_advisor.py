@@ -250,3 +250,74 @@ def analyze_roll(reports):
                        "gamma_max": round(float(np.exp(retained.max())), 3)}
     result["warnings"].append("整卷共用一个 gamma，保留各张曝光与精调；不同拍摄意图仍需单独判断。")
     return result
+
+
+def sample_roll_frame(lin, params):
+    """Extract compact per-frame transmittance & density stats for roll-level calibration."""
+    params = _config(params)
+    mode = params.get("mode", "color")
+    if mode != "color":
+        return dict(ok=False, mode=mode, reason="仅彩色负片需要整卷片基与色彩联合标定。")
+    lin = np.asarray(lin)
+    if lin.ndim != 3 or lin.shape[-1] != 3 or min(lin.shape[:2], default=0) < 8 or not np.isfinite(lin).all():
+        return dict(ok=False, mode=mode, reason="画面无效，已跳过。")
+    step = max(1, int(np.ceil(max(lin.shape[:2]) / 384)))
+    sample = np.asarray(lin[::step, ::step], dtype=np.float32)
+    # 1) 全图（含未裁掉的片边/高透区）用于估计片基透过率 Dmin
+    oriented = decast.orient_image(sample, params.get("rotate", 0), params.get("flip", "none"))
+    flat_all = np.clip(oriented.reshape(-1, 3), 1e-5, 1.0)
+    dmin_est = np.percentile(flat_all, 99.5, axis=0)
+    # 2) 有效画面区域用于检查画面是否有真实曝光内容（排除纯片基/黑片）
+    opts = params.copy()
+    opts["crop_rect"] = params.get("crop_rect") or params.get("stats_rect")
+    opts["stats_rect"] = None
+    region = _region(sample, opts)
+    if region.size < 192:
+        return dict(ok=False, mode=mode, reason="有效裁切区域太小。")
+    flat = np.clip(region.reshape(-1, 3), 1e-5, 1.0)
+    density = -np.log10(flat)
+    span = float(np.median(np.percentile(density, 99, axis=0) - np.percentile(density, 1, axis=0)))
+    if span < 0.02:
+        return dict(ok=False, mode=mode, reason="画面密度变化过小（可能是空白帧）。")
+    return dict(
+        ok=True,
+        mode=mode,
+        dmin=[round(float(v), 5) for v in dmin_est],
+        density_span=round(span, 4),
+    )
+
+
+def calibrate_roll_base(frame_samples):
+    """Compute a robust roll-wide joint film base (Dmin) from per-frame samples.
+
+    Rejects outlier frames via MAD in log-transmittance space so one blank or
+    heavily overexposed frame cannot corrupt the roll's shared orange-mask anchor.
+    """
+    valid = [s for s in frame_samples if s and s.get("ok") and isinstance(s.get("dmin"), list) and len(s["dmin"]) == 3]
+    if not valid:
+        return dict(ok=False, roll_dmin=None, accepted_count=0, rejected_count=len(frame_samples),
+                    warnings=["没有可用于整卷片基标定的彩色负片样本。"])
+    arr = np.clip(np.asarray([s["dmin"] for s in valid], dtype=np.float64), 1e-5, 1.0)
+    log_arr = np.log(arr)
+    med = np.median(log_arr, axis=0)
+    dist = np.linalg.norm(log_arr - med, axis=1)
+    mad = float(np.median(dist))
+    keep = dist <= max(0.18, 3.0 * 1.4826 * mad)
+    if not keep.any():
+        keep[:] = True
+    retained = arr[keep]
+    roll_dmin = np.median(retained, axis=0)
+    accepted = int(keep.sum())
+    rejected = len(frame_samples) - accepted
+    warnings = []
+    if accepted < 3:
+        warnings.append("可用样本不足 3 张，片基估计稳定性有限。")
+    if rejected > 0:
+        warnings.append(f"已自动排除 {rejected} 张离群或非彩负样本。")
+    return dict(
+        ok=True,
+        roll_dmin=[round(float(v), 5) for v in roll_dmin],
+        accepted_count=accepted,
+        rejected_count=rejected,
+        warnings=warnings,
+    )

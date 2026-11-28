@@ -6,13 +6,22 @@ struct BatchExportSettings {
   let bits: Int
   let quality: Double
   let resize: Double
+  var hdrHeadroom: Double = 2.0
+
+  var isUHDR: Bool { format == "uhdr" }
+  var fileExtension: String { isUHDR ? "jpg" : format }
 
   func message(path: String, params: J, output: URL) -> J {
-    .object(["action": .string("export"), "body": .object([
+    var body: [String: J] = [
       "path": .string(path), "params": params, "out": .string(output.path),
       "bits": .number(format == "tif" ? Double(bits) : 8),
       "quality": .number(quality), "resize": .number(resize), "overwrite": .bool(false),
-    ])])
+    ]
+    if isUHDR {
+      body["hdr"] = .bool(true)
+      body["hdr_headroom"] = .number(hdrHeadroom)
+    }
+    return .object(["action": .string("export"), "body": .object(body)])
   }
 }
 
@@ -71,12 +80,137 @@ extension WorkbenchState {
     guard path.hasPrefix("/") else { batchError = "请输入以 / 开头的完整文件夹路径，或点“选择…” 。"; return }
     let plan = BatchExportPlan(
       paths: batchExportPhotos.map(\.path), destination: URL(fileURLWithPath: path),
-      settings: BatchExportSettings(format: exportFormat, bits: exportBits, quality: exportQuality, resize: exportResize),
+      settings: BatchExportSettings(format: exportFormat, bits: exportBits, quality: exportQuality, resize: exportResize, hdrHeadroom: exportHDRHeadroom),
       currentPath: parameterPath == selected ? selected : nil, currentParams: params)
     busy = true
     batchRunning = true
     cancelBatch = false
-    Task { await performBatchExport(plan) { try await self.engine.call($0) } }
+    Task {
+      if plan.paths.count >= 2 {
+        await performParallelBatchExport(plan)
+      } else {
+        await performBatchExport(plan) { try await self.engine.call($0) }
+      }
+    }
+  }
+
+  /// Multi-process parallel export pool for multi-frame rolls on multi-core Apple Silicon.
+  func performParallelBatchExport(_ plan: BatchExportPlan) async {
+    busy = true
+    batchRunning = true
+    batchFinished = false
+    batchTotal = plan.paths.count
+    batchCompleted = 0
+    batchFailures = []
+    batchOutputs = []
+    batchError = nil
+    batchCancelled = false
+    progress = 0
+    defer { busy = false; batchRunning = false }
+    do {
+      try FileManager.default.createDirectory(at: plan.destination, withIntermediateDirectories: true)
+    } catch {
+      batchError = "无法创建导出文件夹：\(error.localizedDescription)"
+      return
+    }
+
+    // Reserve unique output URLs deterministically up front so parallel workers never race.
+    var reserved = Set<String>()
+    var jobs: [(index: Int, path: String, output: URL)] = []
+    for (i, path) in plan.paths.enumerated() {
+      let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + (plan.settings.isUHDR ? "_uhdr" : "_pos")
+      var url = plan.destination.appendingPathComponent(stem).appendingPathExtension(plan.settings.fileExtension)
+      var suffix = 1
+      while FileManager.default.fileExists(atPath: url.path) || reserved.contains(url.path) {
+        url = plan.destination.appendingPathComponent(stem + "-\(suffix)").appendingPathExtension(plan.settings.fileExtension)
+        suffix += 1
+      }
+      reserved.insert(url.path)
+      jobs.append((i, path, url))
+    }
+
+    let concurrency = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2), jobs.count)
+    let workers = (0..<concurrency).map { _ in EngineBridge(background: true) }
+    var nextJob = 0
+    var finishedCount = 0
+    var results: [Int: (ok: Bool, path: String, output: URL, error: String?)] = [:]
+
+    await withTaskGroup(of: (Int, Int, Bool, String, URL, String?).self) { group in
+      @MainActor func enqueue(workerIdx: Int) {
+        guard !cancelBatch, nextJob < jobs.count else { return }
+        let job = jobs[nextJob]
+        nextJob += 1
+        let worker = workers[workerIdx]
+        let isCurrent = job.path == plan.currentPath
+        let currentParams = plan.currentParams
+        let settings = plan.settings
+        group.addTask {
+          do {
+            let p: J
+            if isCurrent {
+              p = currentParams
+            } else {
+              p = try await worker.call(.object(["action": .string("adjustments"), "body": .object(["path": .string(job.path)])]))["params"]
+            }
+            _ = try await worker.call(settings.message(path: job.path, params: p, output: job.output))
+            return (workerIdx, job.index, true, job.path, job.output, nil)
+          } catch {
+            return (workerIdx, job.index, false, job.path, job.output, error.localizedDescription)
+          }
+        }
+      }
+
+      for w in 0..<concurrency { enqueue(workerIdx: w) }
+
+      for await (workerIdx, index, ok, path, output, err) in group {
+        finishedCount += 1
+        results[index] = (ok, path, output, err)
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        batchCurrentName = name
+        if ok { batchCompleted += 1 }
+        progress = Double(finishedCount) / Double(max(1, batchTotal))
+        status = "并行导出 \(finishedCount) / \(batchTotal)（\(concurrency) 路）· \(name)"
+        enqueue(workerIdx: workerIdx)
+      }
+    }
+
+    var report = ["NegativeMaster 整卷并行导出（\(concurrency) 路）", "格式：\(plan.settings.format.uppercased()) · 长边：\(Int(plan.settings.resize))（0 为原尺寸）", ""]
+    var jpegIndex: [J] = []
+    for i in 0..<plan.paths.count {
+      guard let r = results[i] else { continue }
+      let name = URL(fileURLWithPath: r.path).lastPathComponent
+      if r.ok {
+        batchOutputs.append(r.output)
+        if plan.settings.format == "jpg" {
+          jpegIndex.append(.object(["source": .string(r.path), "path": .string(r.output.path)]))
+        }
+        report.append("成功：\(name) → \(r.output.lastPathComponent)")
+      } else {
+        let message = "\(name)：\(r.error ?? "导出失败")"
+        batchFailures.append(message)
+        report.append("失败：" + message)
+      }
+    }
+
+    batchCancelled = cancelBatch && batchCompleted + batchFailures.count < batchTotal
+    batchFinished = true
+    let remaining = batchTotal - batchCompleted - batchFailures.count
+    status = "已导出 \(batchCompleted) / \(batchTotal) 张"
+      + (batchFailures.isEmpty ? "" : "，失败 \(batchFailures.count) 张")
+      + (batchCancelled ? "，已停止后续 \(remaining) 张" : "")
+    report.append("\n" + status)
+    if !jpegIndex.isEmpty {
+      do {
+        _ = try await engine.call(.object(["action": .string("export_log"), "body": .object([
+          "directory": .string(plan.destination.path), "items": .array(jpegIndex)
+        ])]))
+      } catch { batchError = "JPEG 已导出，但索引日志保存失败：\(error.localizedDescription)" }
+    }
+    do {
+      let url = BatchExportPlan.availableURL(in: plan.destination, stem: "导出记录", ext: "txt")
+      try report.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    } catch { batchError = "照片处理已结束，但导出记录未能保存：\(error.localizedDescription)" }
+    lastExport = plan.destination
   }
 
   /// The queue owns an immutable input/options snapshot. A bad frame does not abort the roll.
@@ -112,12 +246,12 @@ extension WorkbenchState {
         }
         // Cancellation can arrive while loading another frame's saved adjustments.
         if cancelBatch { break }
-        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + "_pos"
-        let output = BatchExportPlan.availableURL(in: plan.destination, stem: stem, ext: plan.settings.format)
+        let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + (plan.settings.isUHDR ? "_uhdr" : "_pos")
+        let output = BatchExportPlan.availableURL(in: plan.destination, stem: stem, ext: plan.settings.fileExtension)
         _ = try await request(plan.settings.message(path: path, params: settings, output: output))
         batchCompleted += 1
         batchOutputs.append(output)
-        if plan.settings.format == "jpg" {
+        if plan.settings.format == "jpg" || plan.settings.isUHDR {
           jpegIndex.append(.object(["source": .string(path), "path": .string(output.path)]))
         }
         report.append("成功：\(batchCurrentName) → \(output.lastPathComponent)")
@@ -180,13 +314,16 @@ struct RollExportSheet: View {
             Text("列表中已勾选 · \(s.visibleCheckedPhotos.count) 张").tag("selected")
           }.help("范围跟随照片列表的筛选；同名 RAW 和 JPEG 分别导出")
           Picker("格式", selection: bindings.exportFormat) {
-            Text("TIFF").tag("tif"); Text("JPEG").tag("jpg"); Text("PNG").tag("png")
+            Text("TIFF").tag("tif"); Text("JPEG").tag("jpg"); Text("Ultra HDR JPEG (Gain Map)").tag("uhdr"); Text("PNG").tag("png")
           }
           if s.exportFormat == "tif" {
             Picker("位深", selection: bindings.exportBits) { Text("16 位").tag(16); Text("8 位").tag(8) }
           }
-          if s.exportFormat == "jpg" {
+          if s.exportFormat == "jpg" || s.exportFormat == "uhdr" {
             NumericControl(title: "JPEG 质量", value: bindings.exportQuality, range: 1...100, step: 1)
+          }
+          if s.exportFormat == "uhdr" {
+            NumericControl(title: "HDR 高光扩展 · EV", value: bindings.exportHDRHeadroom, range: 0.5...3.0, step: 0.1)
           }
           NumericControl(title: "长边像素 · 0 为原尺寸", value: bindings.exportResize, range: 0...12000, step: 100)
           LabeledContent("导出到") {

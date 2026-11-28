@@ -19,14 +19,24 @@ def snapshot(gui, path):
 def validate_patch(patch):
     if not isinstance(patch, dict) or not patch:
         raise ValueError('缺少批量调整参数')
-    if set(patch) not in ({'gamma'}, {'nd_gamma'}, {'crop_rect', 'level_angle', 'geometry_source'}):
-        raise ValueError('批量处理只能更改 Gamma 或裁剪与校平')
-    for key in ('gamma', 'nd_gamma', 'level_angle'):
+    keys = set(patch)
+    cal_allowed = {'roll_dmin', 'gamma', 'nd_gamma', 'wb', 'dye_unmix', 'auto_crossover', 'filmic_rolloff'}
+    is_cal = ('roll_dmin' in keys and keys.issubset(cal_allowed))
+    if keys not in ({'gamma'}, {'nd_gamma'}, {'crop_rect', 'level_angle', 'geometry_source'}) and not is_cal:
+        raise ValueError('批量处理只能更改 Gamma、整卷智能标定或裁剪与校平')
+    for key in ('gamma', 'nd_gamma', 'level_angle', 'dye_unmix', 'auto_crossover', 'filmic_rolloff'):
         if key in patch:
             value = patch[key]
-            lo, hi = {'gamma': (.6, 3), 'nd_gamma': (1, 8), 'level_angle': (-15, 15)}[key]
+            lo, hi = {'gamma': (.6, 3), 'nd_gamma': (1, 8), 'level_angle': (-15, 15),
+                      'dye_unmix': (0, 1), 'auto_crossover': (0, 1), 'filmic_rolloff': (0, 1)}[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not lo <= value <= hi:
                 raise ValueError('批量调整数值无效')
+    if 'wb' in patch and patch['wb'] not in ('gray', 'smart', 'none'):
+        raise ValueError('白平衡模式无效')
+    if 'roll_dmin' in patch and patch['roll_dmin'] is not None:
+        rd = patch['roll_dmin']
+        if not isinstance(rd, list) or len(rd) != 3 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 1e-5 <= v <= 1.0 for v in rd):
+            raise ValueError('整卷片基参数无效')
     if 'crop_rect' in patch:
         r = patch['crop_rect']
         if not isinstance(r, list) or len(r) != 4 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 <= v <= 1 for v in r) or r[2] <= r[0] or r[3] <= r[1] or patch['geometry_source'] != 'auto':

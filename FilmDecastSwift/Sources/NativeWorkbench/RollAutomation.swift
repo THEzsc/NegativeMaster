@@ -19,6 +19,11 @@ struct RollSuggestion: Identifiable {
       let r = patch["crop_rect"].array.map(\.double)
       return String(format: "画面 %.0f%% × %.0f%% · 校平 %+.2f°", (r[2]-r[0])*100, (r[3]-r[1])*100, patch["level_angle"].double)
     }
+    if patch["roll_dmin"] != .null {
+      let key = report["parameter_key"].string.isEmpty ? "gamma" : report["parameter_key"].string
+      let gPart = patch[key] != .null ? String(format: " · %@ %.3f", key == "nd_gamma" ? "反差" : "Gamma", patch[key].double) : ""
+      return "锁定整卷片基 · 智能灰边 · 染料解耦\(gPart)"
+    }
     let key = report["parameter_key"].string
     guard patch[key] != .null else { return note }
     return String(format: "%@ %.3f → %.3f", key == "nd_gamma" ? "纸张反差" : "Gamma", before[key].double, patch[key].double)
@@ -52,7 +57,11 @@ extension WorkbenchState {
     if automationScope == "roll" { return photos }
     return automationScope == "selected" ? visibleCheckedPhotos : filteredPhotos
   }
-  var automationTitle: String { automationKind == "crop" ? "整卷自动裁剪与校平" : "整卷逐张 Gamma 分析" }
+  var automationTitle: String {
+    if automationKind == "crop" { return "整卷自动裁剪与校平" }
+    if automationKind == "smart_color" { return "整卷智能校色（片基 + 灰边 + 解耦 + Gamma）" }
+    return "整卷逐张 Gamma 分析"
+  }
   var automationChosen: Int { automationRows.filter { $0.included && $0.eligible && !$0.applied }.count }
   var automationUndoCount: Int { automationRows.filter { $0.applied && $0.undoID != nil }.count }
 
@@ -91,6 +100,74 @@ extension WorkbenchState {
   func runRollAnalysis(paths: [String], request: (J) async throws -> J) async {
     let kind = automationKind, useReference = useRollReference
     automationRows = []; automationDone = 0; automationTotal = paths.count
+    if kind == "smart_color" {
+      // Phase 1: joint film-base Dmin estimation across all color negative frames.
+      var snapshots: [(path: String, snap: J)] = []
+      var samples: [J] = []
+      for path in paths {
+        if automationStop { break }
+        automationName = "片基采样 · " + URL(fileURLWithPath: path).lastPathComponent
+        do {
+          let snap = try await request(.object(["action": .string("batch_snapshot"), "body": .object(["path": .string(path)])]))
+          snapshots.append((path, snap))
+          if snap["params"]["mode"].string == "color" {
+            let s = try await request(.object(["action": .string("sample_roll_frame"), "body": .object(["path": .string(path), "params": snap["params"]])]))
+            samples.append(s)
+          }
+        } catch {
+          automationRows.append(RollSuggestion(path: path, note: error.localizedDescription))
+        }
+        automationDone += 1
+      }
+      if automationStop {
+        automationStopped = true; automationPhase = "review"; return
+      }
+      let cal = (try? await request(.object(["action": .string("calibrate_roll_base"), "body": .object(["samples": .array(samples)])]))) ?? .null
+      let rollDmin = cal["roll_dmin"]
+      if !cal["ok"].bool || rollDmin == .null {
+        automationError = cal["warnings"].array.first?.string ?? "未能从本卷彩色负片估计出有效片基。"
+        automationPhase = "review"
+        return
+      }
+      // Phase 2: evaluate per-frame Gamma under the locked roll Dmin + smart WB + unmixing.
+      automationDone = 0; automationTotal = snapshots.count
+      for (path, snap) in snapshots {
+        if automationStop { break }
+        automationName = "校色分析 · " + URL(fileURLWithPath: path).lastPathComponent
+        let p = snap["params"]
+        if p["mode"].string != "color" {
+          automationRows.append(RollSuggestion(path: path, before: p, token: snap["token"], note: "非彩色负片，已跳过"))
+          automationDone += 1; continue
+        }
+        var trial = p
+        trial["roll_dmin"] = rollDmin
+        trial["wb"] = .string("smart")
+        trial["dye_unmix"] = .number(0.35)
+        trial["auto_crossover"] = .number(0.40)
+        trial["filmic_rolloff"] = .number(0.30)
+        var patch: [String: J] = [
+          "roll_dmin": rollDmin,
+          "wb": .string("smart"),
+          "dye_unmix": .number(0.35),
+          "auto_crossover": .number(0.40),
+          "filmic_rolloff": .number(0.30),
+        ]
+        var row = RollSuggestion(path: path, before: p, token: snap["token"], patch: .object(patch), included: true)
+        if let gRes = try? await request(.object(["action": .string("analyze_gamma"), "body": .object(["path": .string(path), "params": trial])])) {
+          let rep = gRes["report"]
+          row.report = rep
+          if GammaRecommendation.canApply(rep), ["medium", "high"].contains(rep["confidence"].string) {
+            patch[rep["parameter_key"].string] = rep["recommendation"]
+            row.patch = .object(patch)
+          }
+        }
+        automationRows.append(row)
+        automationDone += 1
+      }
+      automationStopped = automationStop && automationDone < automationTotal
+      automationPhase = "review"
+      return
+    }
     for path in paths {
       if automationStop { break }
       automationName = URL(fileURLWithPath: path).lastPathComponent

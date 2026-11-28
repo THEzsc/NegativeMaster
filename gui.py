@@ -59,6 +59,8 @@ DEFAULTS = dict(
     mode="color", temp=0.0, tint=0.0,
     sharpen=0.0, sharpen_radius=2.0, wb_point=None, wb_rect=None,
     film_base_rect=None, shadow_rect=None, highlight_rect=None,
+    # 高级物理去色罩、整卷片基锁定与电影感影调
+    dye_unmix=0.0, auto_crossover=0.0, filmic_rolloff=0.0, roll_dmin=None,
     # LR 风格精调
     exposure=0.0, highlights=0.0, shadows=0.0, whites=0.0, blacks=0.0,
     curve=None, curve_r=None, curve_g=None, curve_b=None,
@@ -83,6 +85,7 @@ BASE_PARAM_KEYS = ("mode", "rotate", "flip", "level_angle",
                    "wb", "wb_point", "wb_rect", "temp", "tint", "gamma", "contrast",
                    "margin", "base_rect", "input_gamma",
                    "film_base_rect", "shadow_rect", "highlight_rect",
+                   "dye_unmix", "auto_crossover", "roll_dmin",
                    "negadoctor", "nd_gamma", "nd_exposure",
                    "nd_dmax", "nd_offset", "nd_black", "nd_softclip")
 

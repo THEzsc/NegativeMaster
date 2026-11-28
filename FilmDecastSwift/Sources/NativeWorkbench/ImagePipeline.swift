@@ -105,6 +105,21 @@ actor ImagePipeline {
       return decode(data, size: 2000)
     }.value
   }
+  nonisolated static func rawRGBA(_ url: URL, width: Int, height: Int) async -> CGImage? {
+    guard width > 0, height > 0 else { return nil }
+    return await Task.detached(priority: .userInitiated) {
+      guard let data = try? Data(contentsOf: url),
+            data.count == width * height * 4,
+            let provider = CGDataProvider(data: data as CFData),
+            let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+      let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+      return CGImage(
+        width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+        bytesPerRow: width * 4, space: space, bitmapInfo: bitmapInfo,
+        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+      )
+    }.value
+  }
   nonisolated static func detail(_ url: URL, size: Int) async -> CGImage? {
     await Task.detached(priority: .utility) {
       guard let source = CGImageSourceCreateWithURL(url as CFURL,

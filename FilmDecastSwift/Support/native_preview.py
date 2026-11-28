@@ -11,8 +11,8 @@ from PIL import Image
 import decast
 
 class PreviewCache:
-    def __init__(self, directory=None, limit=2, byte_limit=24*1024*1024):
-        self.directory = Path(directory or os.environ.get('NM_PREVIEW_CACHE', Path.home() / 'Library/Caches/NegativeMaster/linear-v1'))
+    def __init__(self, directory=None, limit=8, byte_limit=128*1024*1024):
+        self.directory = Path(directory or os.environ.get('NM_PREVIEW_CACHE', Path.home() / 'Library/Caches/NegativeMaster/linear-v2'))
         self.limit = limit
         self.byte_limit = byte_limit
         self.bytes = 0
@@ -23,21 +23,24 @@ class PreviewCache:
     def key(self, path, opts):
         stat = Path(path).stat()
         options = [getattr(opts, k, None) for k in ('raw_denoise','no_camera_wb','no_autorotate','input_gamma')]
-        return hashlib.sha256(json.dumps([str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns, options, 1]).encode()).hexdigest()
+        return hashlib.sha256(json.dumps([str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns, options, 2]).encode()).hexdigest()
 
     def load(self, path, opts):
         key = self.key(path, opts)
         if key in self.memory:
             self.memory.move_to_end(key)
             return self.memory[key]
-        cached = self.directory / (key + '.npz')
+        cached_npy = self.directory / (key + '.npy')
+        cached_meta = self.directory / (key + '.json')
         value = None
         try:
-            with np.load(cached, allow_pickle=False) as f:
-                a, shape = f['image'], tuple(int(n) for n in f['shape'])
+            if cached_npy.is_file() and cached_meta.is_file():
+                meta = json.loads(cached_meta.read_text(encoding='utf-8'))
+                shape = tuple(int(n) for n in meta['shape'])
+                a = np.load(cached_npy, allow_pickle=False)
                 if a.dtype == np.float32 and a.ndim == 3 and a.shape[2] == 3 and max(a.shape[:2]) <= 1500:
                     value = (a, shape)
-        except (OSError, ValueError, KeyError, EOFError):
+        except (OSError, ValueError, KeyError, EOFError, TypeError):
             pass
         if value is None:
             if Path(path).suffix.lower() in decast.RAW_EXTS:
@@ -60,19 +63,27 @@ class PreviewCache:
             if scale < 1:
                 size = (round(a.shape[1]*scale), round(a.shape[0]*scale))
                 a = np.stack([np.asarray(Image.fromarray(a[...,c]).resize(size, Image.Resampling.BOX)) for c in range(3)], axis=-1)
-            value = (a.astype(np.float32, copy=False), shape)
+            value = (np.ascontiguousarray(a, dtype=np.float32), shape)
             try:
                 self.directory.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=self.directory, suffix='.tmp', delete=False) as f:
-                    temp = Path(f.name)
+                with tempfile.NamedTemporaryFile(dir=self.directory, suffix='.tmp.npy', delete=False) as f:
+                    temp_npy = Path(f.name)
                     try:
-                        np.savez(f, image=value[0], shape=np.array(shape))
-                        os.replace(temp, cached)
+                        np.save(f, value[0])
+                        os.replace(temp_npy, cached_npy)
                     finally:
-                        temp.unlink(missing_ok=True)
+                        temp_npy.unlink(missing_ok=True)
+                with tempfile.NamedTemporaryFile(dir=self.directory, suffix='.tmp.json', mode='w', encoding='utf-8', delete=False) as mf:
+                    temp_meta = Path(mf.name)
+                    try:
+                        json.dump({'shape': list(shape)}, mf)
+                        mf.flush()
+                        os.replace(temp_meta, cached_meta)
+                    finally:
+                        temp_meta.unlink(missing_ok=True)
                 # Avoid rescanning the entire disk cache on every photo change.
                 now = time.monotonic()
-                self._written_since_trim += cached.stat().st_size
+                self._written_since_trim += cached_npy.stat().st_size
                 if (self._last_trim is None or now - self._last_trim >= 60
                         or self._written_since_trim >= 64*1024*1024):
                     self.trim()
@@ -89,9 +100,10 @@ class PreviewCache:
         return value
 
     def trim(self):
-        files = sorted(self.directory.glob('*.npz'), key=lambda p: p.stat().st_mtime, reverse=True)
+        files = sorted(self.directory.glob('*.npy'), key=lambda p: p.stat().st_mtime, reverse=True)
         size = 0
         for f in files:
             size += f.stat().st_size
             if size > 512*1024*1024:
                 f.unlink(missing_ok=True)
+                f.with_suffix('.json').unlink(missing_ok=True)

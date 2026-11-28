@@ -52,7 +52,7 @@ struct HistogramView: View {
         ctx.stroke(path, with: .color(colors[c].opacity(0.85)), lineWidth: 1)
       }
     }
-    .frame(height: 90)
+    .frame(minHeight: 60)
     .frame(maxWidth: .infinity)
   }
 }

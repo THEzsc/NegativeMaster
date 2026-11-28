@@ -95,14 +95,16 @@ private final class WorkerConnection {
     output = from.fileHandleForReading
     buffer = Data()
   }
-  func call(_ message: J, transientTicket: RequestCancellation? = nil) throws -> J {
+  func call(_ message: J, cancelTicket: RequestCancellation? = nil, stopAfter: Bool = false) throws -> J {
     try start()
-    if let ticket = transientTicket, let process {
+    if let ticket = cancelTicket, let process {
       ticket.onCancel { if process.isRunning { process.terminate() } }
     }
     defer {
-      if let ticket = transientTicket {
+      if let ticket = cancelTicket {
         ticket.clearCancelAction()
+      }
+      if stopAfter {
         stop()
       }
     }
@@ -157,8 +159,10 @@ final class EngineBridge: @unchecked Sendable {
   private let queue: DispatchQueue
   private let connection: WorkerConnection
   private let transient: Bool
-  init(background: Bool = false, transient: Bool = false) {
+  private let cancelTerminates: Bool
+  init(background: Bool = false, transient: Bool = false, cancelTerminates: Bool = false) {
     self.transient = transient
+    self.cancelTerminates = transient || cancelTerminates
     queue = DispatchQueue(label: "NegativeMaster.engine", qos: background ? .utility : .userInitiated)
     connection = WorkerConnection(background: background)
   }
@@ -170,7 +174,7 @@ final class EngineBridge: @unchecked Sendable {
         queue.async { [self] in
           guard !ticket.isCancelled else { continuation.resume(throwing: CancellationError()); return }
           do {
-            let result = try connection.call(message, transientTicket: transient ? ticket : nil)
+            let result = try connection.call(message, cancelTicket: cancelTerminates ? ticket : nil, stopAfter: transient)
             if ticket.isCancelled { continuation.resume(throwing: CancellationError()) }
             else { continuation.resume(returning: result) }
           } catch { continuation.resume(throwing: ticket.isCancelled ? CancellationError() : error) }

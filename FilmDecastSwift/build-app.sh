@@ -58,9 +58,15 @@ if [[ "${NM_CLASSIC_PREVIEW:-0}" == "1" ]]; then
   /usr/libexec/PlistBuddy -c 'Set :CFBundleName NegativeMaster Classic Preview' "$APP_PATH/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName NegativeMaster Classic Preview' "$APP_PATH/Contents/Info.plist"
 fi
-for source in gui.py decast.py sheet_app.py contact_sheet.py film_effects.py film_reference.py platform_support.py archive_app.py archive_index.py film_artwork.py workflow_app.py web_workbench.py conversion_advisor.py; do
+if [[ -f "$PROJECT_DIR/decast_fast.c" ]] && command -v clang >/dev/null 2>&1; then
+  clang -O3 -shared -fPIC -o "$PROJECT_DIR/libdecast_fast.dylib" "$PROJECT_DIR/decast_fast.c"
+fi
+for source in gui.py decast.py decast_accel.py hdr_merge.py camera_tether.py sheet_app.py contact_sheet.py film_effects.py film_reference.py platform_support.py archive_app.py archive_index.py film_artwork.py workflow_app.py web_workbench.py conversion_advisor.py; do
   cp "$PROJECT_DIR/$source" "$APP_PATH/Contents/Resources/Engine/$source"
 done
+if [[ -f "$PROJECT_DIR/libdecast_fast.dylib" ]]; then
+  cp "$PROJECT_DIR/libdecast_fast.dylib" "$APP_PATH/Contents/Resources/Engine/libdecast_fast.dylib"
+fi
 for folder in data static templates presets; do
   /usr/bin/ditto "$PROJECT_DIR/$folder" "$APP_PATH/Contents/Resources/Engine/$folder"
 done

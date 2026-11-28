@@ -35,6 +35,8 @@ output/
 
 # Local native build and verification artifacts
 work/
+libdecast_fast.dylib
+libdecast_fast.so
 # Personal local film archive (database, thumbnails, covers)
 archive_data/
 *archive*.zip

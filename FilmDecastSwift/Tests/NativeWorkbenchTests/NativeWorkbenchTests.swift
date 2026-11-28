@@ -754,4 +754,29 @@ final class NativeWorkbenchTests: XCTestCase {
     XCTAssertEqual(state.params, before)
   }
 
+  func testVectorscopePlotsNeutralAtCenterAndRedInUpperLeft() {
+    let w = 16, h = 16
+    var gray = [UInt8](repeating: 0, count: w * h * 4)
+    var red = [UInt8](repeating: 0, count: w * h * 4)
+    for i in 0..<(w * h) {
+      gray[i * 4] = 140; gray[i * 4 + 1] = 140; gray[i * 4 + 2] = 140; gray[i * 4 + 3] = 255
+      red[i * 4] = 240; red[i * 4 + 1] = 20; red[i * 4 + 2] = 20; red[i * 4 + 3] = 255
+    }
+    let grayImg = VectorscopeRenderer.render(rgba: gray, width: w, height: h)
+    let redImg = VectorscopeRenderer.render(rgba: red, width: w, height: h)
+    XCTAssertEqual(grayImg?.width, VectorscopeRenderer.gridSize)
+    XCTAssertEqual(redImg?.height, VectorscopeRenderer.gridSize)
+    // Verify alpha concentration: gray is near center (80,80), red is in upper-left quadrant (x<80, y<40)
+    func alphaAt(_ img: CGImage, x: Int, y: Int) -> UInt8 {
+      guard let data = img.dataProvider?.data as Data? else { return 0 }
+      return data[(y * img.width + x) * 4 + 3]
+    }
+    XCTAssertGreaterThan(alphaAt(grayImg!, x: 80, y: 80), 100)
+    XCTAssertEqual(alphaAt(grayImg!, x: 20, y: 20), 0)
+    // Red has Cb < 0 (x < 80) and Cr > 0 (y < 80)
+    var upperLeftSum = 0
+    for y in 0..<60 { for x in 40..<80 { upperLeftSum += Int(alphaAt(redImg!, x: x, y: y)) } }
+    XCTAssertGreaterThan(upperLeftSum, 100)
+  }
+
 }

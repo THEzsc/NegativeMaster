@@ -16,8 +16,12 @@ struct WorkbenchInspector: View {
         }
       }.padding(16)
       if mode == .develop {
-        HistogramView(data: ["r", "g", "b"].map { s.histogram[$0].array.map { Float($0.double) } })
-          .frame(height: 65).padding(.horizontal, 16)
+        HStack(spacing: 8) {
+          HistogramView(data: ["r", "g", "b"].map { s.histogram[$0].array.map { Float($0.double) } })
+            .frame(height: 92)
+          VectorscopeView(trace: s.vectorscope, zoom2x: bindings.vectorscopeZoom2x)
+            .frame(width: 92, height: 92)
+        }.padding(.horizontal, 16)
         HStack {
           Button(s.selectionTool == "crop" ? "完成裁剪" : "裁剪") {
             s.selectionTool = s.selectionTool == "crop" ? "" : "crop"
@@ -26,6 +30,7 @@ struct WorkbenchInspector: View {
           Menu("自动") {
             Button("裁剪这张", action: s.autoCrop)
             Button("整卷裁剪…") { s.presentRollAutomation("crop") }
+            Button("整卷智能校色…") { s.presentRollAutomation("smart_color") }
             Button("逐张估计整卷 Gamma…") { s.presentRollAutomation("gamma") }
           }
           Spacer()
@@ -84,7 +89,7 @@ struct WorkbenchInspector: View {
     }
     }
     DevelopPanel("基本", id: "light") {
-      stringPicker("白平衡", key: "wb", choices: [("gray", "自动"), ("none", "关闭")])
+      stringPicker("白平衡", key: "wb", choices: [("smart", "智能灰边"), ("gray", "灰世界"), ("none", "关闭")])
       number("temp", "色温", -100...100, 1)
       number("tint", "色调", -100...100, 1)
       sampleButton("wb_rect", "框选中性灰")
@@ -94,6 +99,7 @@ struct WorkbenchInspector: View {
       number("shadows", "阴影", -100...100, 1)
       number("whites", "白色", -100...100, 1)
       number("blacks", "黑色", -100...100, 1)
+      number("filmic_rolloff", "电影高光滚降", 0...1, 0.05)
       number("vibrance", "鲜艳度", -100...100, 1)
       number("saturation", "饱和度", 0...2, 0.02)
     }
@@ -144,6 +150,17 @@ struct WorkbenchInspector: View {
       sampleButton("film_base_rect", "框选片基")
       sampleButton("shadow_rect", "框选暗部")
       sampleButton("highlight_rect", "框选亮部")
+      if s.params["roll_dmin"] != .null {
+        HStack {
+          Text("已锁定整卷片基").font(.caption).foregroundStyle(.secondary)
+          Spacer()
+          Button("清除") { s.setParam("roll_dmin", .null) }
+        }
+      }
+      }
+      DisclosureGroup("物理色彩增强") {
+      number("dye_unmix", "染料串扰解耦", 0...1, 0.05)
+      number("auto_crossover", "去交叉偏色", 0...1, 0.05)
       }
       DisclosureGroup("Negadoctor 冲印") {
       Toggle("启用 Negadoctor", isOn: boolBinding("negadoctor"))

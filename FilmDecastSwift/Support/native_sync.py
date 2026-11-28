@@ -3,12 +3,12 @@ import copy
 
 GROUPS = [
     ('film', '胶片类型', ['mode']),
-    ('inversion', '反转设置', ['negadoctor', 'nd_dmax', 'nd_offset', 'nd_black', 'nd_softclip', 'nd_exposure']),
+    ('inversion', '反转设置', ['negadoctor', 'nd_dmax', 'nd_offset', 'nd_black', 'nd_softclip', 'nd_exposure', 'dye_unmix', 'auto_crossover', 'roll_dmin']),
     ('gamma', 'Gamma', ['gamma', 'nd_gamma']),
     ('exposure', '曝光', ['exposure']),
     ('levels', '黑白场', ['black_pct', 'white_pct']),
     ('whiteBalance', '白平衡', ['wb', 'temp', 'tint']),
-    ('tone', '影调', ['contrast', 'highlights', 'shadows', 'whites', 'blacks']),
+    ('tone', '影调', ['contrast', 'highlights', 'shadows', 'whites', 'blacks', 'filmic_rolloff']),
     ('color', '色彩', ['saturation', 'vibrance']),
     ('curves', '曲线', ['curve', 'curve_r', 'curve_g', 'curve_b']),
     ('hsl', 'HSL', ['hsl']),
@@ -30,6 +30,7 @@ FIELD_TITLES = dict(mode='胶片类型', gamma='Gamma', nd_gamma='纸张反差',
     crop_rect='裁剪框', level_angle='校平角度', rotate='旋转方向', flip='镜像', emulsion_mirrored='药膜面校正',
     wb_rect='白平衡取样框', wb_point='白平衡取样点', film_base_rect='片基取样', shadow_rect='暗部取样', highlight_rect='亮部取样', base_rect='片基区域',
     negadoctor='Negadoctor', nd_dmax='最大密度', nd_offset='密度偏移', nd_black='黑位', nd_softclip='高光柔和度', nd_exposure='印相曝光',
+    dye_unmix='染料解耦', auto_crossover='去交叉偏色', filmic_rolloff='电影高光滚降', roll_dmin='整卷片基锁定',
     black_pct='黑点百分位', white_pct='白点百分位', use_match='参照匹配开关', reference_path='参照图片',
     no_camera_wb='关闭相机白平衡', no_autorotate='关闭 EXIF 旋转', input_gamma='输入编码')
 BANDS = [('red','红'),('orange','橙'),('yellow','黄'),('green','绿'),('aqua','青'),('blue','蓝'),('purple','紫'),('magenta','品红')]

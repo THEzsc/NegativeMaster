@@ -31,6 +31,7 @@ struct WorkbenchView: View {
     .sheet(isPresented: bindings.showDevelopExport) { ClassicExportSheet().environment(s) }
     .sheet(isPresented: bindings.showRollAutomation) { RollAutomationSheet().environment(s) }
     .sheet(isPresented: bindings.showTransfer) { RollTransferSheet().environment(s) }
+    .sheet(isPresented: bindings.showTetherSheet) { TetherCaptureSheet().environment(s) }
     .onDrop(of: ["public.file-url"], isTargeted: nil) { providers in
       Task {
         var urls: [URL] = []
@@ -119,6 +120,10 @@ struct WorkbenchView: View {
                 systemImage: s.workspace == .develop ? "crop.rotate" : "rectangle.split.3x3")
         }.disabled(s.workspace == .develop && (s.preview == nil || s.busy))
         if s.workspace == .develop {
+          Button(action: s.presentTetherSheet) {
+            Label("双曝光翻拍", systemImage: "camera.aperture")
+          }.help("USB 直控相机双曝光包围翻拍，或合并两张包围 RAW 为 32-bit 线性 HDR 底片")
+            .disabled(!s.ready || s.busy)
           NegativeHoldButton(state: s).frame(width: 34, height: 28)
         } else {
           Button(action: s.saveProject) { Label("保存项目", systemImage: "square.and.arrow.down") }

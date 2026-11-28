@@ -129,11 +129,22 @@ struct ClassicExportSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
       Text("导出照片").font(.title2.bold())
-      Picker("格式", selection: b.exportFormat) { Text("JPEG").tag("jpg"); Text("TIFF").tag("tif"); Text("PNG").tag("png") }
+      Picker("格式", selection: b.exportFormat) {
+        Text("JPEG").tag("jpg")
+        Text("Ultra HDR JPEG (Gain Map)").tag("uhdr")
+        Text("TIFF").tag("tif")
+        Text("PNG").tag("png")
+      }
       if s.exportFormat == "tif" { Picker("位深", selection: b.exportBits) { Text("16 位").tag(16); Text("8 位").tag(8) } }
-      if s.exportFormat == "jpg" { NumericControl(title: "JPEG 质量", value: b.exportQuality, range: 1...100, step: 1) }
+      if s.exportFormat == "jpg" || s.exportFormat == "uhdr" { NumericControl(title: "JPEG 质量", value: b.exportQuality, range: 1...100, step: 1) }
+      if s.exportFormat == "uhdr" {
+        NumericControl(title: "HDR 高光扩展 · EV", value: b.exportHDRHeadroom, range: 0.5...3.0, step: 0.1)
+        if !s.ultrahdrAvailable {
+          Text("未检测到 ultrahdr_app，请先运行：brew install libultrahdr").font(.caption).foregroundStyle(.orange)
+        }
+      }
       NumericControl(title: "长边像素 · 0 为原尺寸", value: b.exportResize, range: 0...12000, step: 100)
       HStack { Spacer(); Button("取消") { dismiss() }; Button("导出当前照片…") { dismiss(); s.exportCurrent() }.buttonStyle(.borderedProminent) }
-    }.padding(24).frame(width: 440)
+    }.padding(24).frame(width: 460)
   }
 }

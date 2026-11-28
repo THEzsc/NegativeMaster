@@ -12,7 +12,8 @@ import UniformTypeIdentifiers
   let engine = EngineBridge()
   let analysisEngine = EngineBridge(background: true)
   let previewEngine = EngineBridge()
-  let detailEngine = EngineBridge(background: true, transient: true)
+  let detailEngine = EngineBridge(background: true, cancelTerminates: true)
+  @ObservationIgnored private var prefetchTask: Task<Void, Never>?
   let archive = ArchiveState()
   var gammaAnalysis: J = .null
   var analyzing = false
@@ -108,6 +109,15 @@ import UniformTypeIdentifiers
   @ObservationIgnored var detailTask: Task<Void, Never>?
   var negative: NSImage?
   var histogram: J = .null
+  var vectorscope: CGImage?
+  var vectorscopeZoom2x = false {
+    didSet {
+      guard vectorscopeZoom2x != oldValue else { return }
+      refreshVectorscope()
+    }
+  }
+  @ObservationIgnored private var latestPreviewCG: CGImage?
+  @ObservationIgnored private var vectorscopeTask: Task<Void, Never>?
   var imageSize = CGSize.zero
   var showNegative = false {
     didSet {
@@ -159,6 +169,29 @@ import UniformTypeIdentifiers
   var exportBits = 16
   var exportQuality = 92.0
   var exportResize = 0.0
+  var exportHDRHeadroom = 2.0
+  var ultrahdrAvailable = false
+  var gphoto2Available = false
+  var showTetherSheet = false
+  var tetherBusy = false
+  var tetherMessage = ""
+  var tetherError: String?
+  var tetherFolder = ""
+  var tetherPrefix = "Scan"
+  var tetherBaseShutter = ""
+  var tetherDeltaEV = 3.0
+  var tetherSettleSec = 0.35
+  var tetherAutoMerge = true
+  var tetherAlign = true
+  var tetherLastOutput = ""
+  var cameraModel = ""
+  var cameraPort = ""
+  var cameraShutter = ""
+  var cameraShutterChoices: [String] = []
+  var cameraISO = ""
+  var cameraAperture = ""
+  var mergePathA = ""
+  var mergePathB = ""
   var lastExport: URL?
   var inspector = true
   var expandedDevelopPanels = WorkbenchState.migratedDevelopPanels(UserDefaults.standard.stringArray(forKey: "native.expandedDevelopPanels"))
@@ -347,6 +380,8 @@ import UniformTypeIdentifiers
     do {
       let r = try await engine.call(.object(["action": .string("bootstrap")]))
       rawExtensions = Set(r["rawExtensions"].array.map(\.string))
+      ultrahdrAvailable = r["ultrahdrAvailable"].bool
+      gphoto2Available = r["gphoto2Available"].bool
       defaults = r["defaults"]
       params = defaults
       sheetDefaults = r["sheetDefaults"]
@@ -423,6 +458,7 @@ import UniformTypeIdentifiers
     await syncTask?.value
     saveTask?.cancel()
     renderTask?.cancel()
+    prefetchTask?.cancel()
     invalidateDetail(resetDemand: true)
     sheetTask?.cancel()
     frameTask?.cancel()
@@ -528,6 +564,9 @@ import UniformTypeIdentifiers
     let token = selectRevision
     selected = path
     preview = nil
+    latestPreviewCG = nil
+    vectorscope = nil
+    vectorscopeTask?.cancel()
     negative = nil
     zoom = 1
     selectionTool = ""
@@ -586,7 +625,8 @@ import UniformTypeIdentifiers
       renderTask?.cancel(); renderTask = nil; renderEpoch += 1; revision += 1
       negativeTask?.cancel()
       selected = nil; parameterPath = nil
-      preview = nil; negative = nil; histogram = .null; imageSize = .zero
+      preview = nil; latestPreviewCG = nil; vectorscope = nil; vectorscopeTask?.cancel()
+      negative = nil; histogram = .null; imageSize = .zero
       params = defaults; gammaAnalysis = .null
       showNegative = false; selectionTool = ""; rendering = false
       undoStack = []; redoStack = []; historyFlags()
@@ -683,28 +723,80 @@ import UniformTypeIdentifiers
           try await renderPreview(path, params: p, interactive: false, token: token)
           if token == revision {
             if showNegative { queueNegative() }
+            schedulePrefetchNeighbors(around: path)
             return
           }
         }
       } catch { if epoch == renderEpoch { failure(error) } }
     }
   }
+  private func schedulePrefetchNeighbors(around path: String) {
+    prefetchTask?.cancel()
+    let list = filteredPhotos
+    guard let idx = list.firstIndex(where: { $0.path == path }), list.count > 1 else { return }
+    var targets: [String] = []
+    if idx + 1 < list.count { targets.append(list[idx + 1].path) }
+    if idx > 0 { targets.append(list[idx - 1].path) }
+    guard !targets.isEmpty else { return }
+    let decodeOpts = J.object([
+      "raw_denoise": params["raw_denoise"],
+      "no_camera_wb": params["no_camera_wb"],
+      "no_autorotate": params["no_autorotate"],
+      "input_gamma": params["input_gamma"],
+    ])
+    prefetchTask = Task(priority: .utility) {
+      try? await Task.sleep(for: .milliseconds(120))
+      guard !Task.isCancelled, !busy, !analyzing else { return }
+      _ = try? await analysisEngine.call(.object([
+        "action": .string("prefetch"),
+        "body": .object([
+          "paths": .array(targets.map { .string($0) }),
+          "params": decodeOpts,
+        ]),
+      ]))
+    }
+  }
   private func renderPreview(_ path: String, params p: J, interactive: Bool, token: Int) async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("NegativeMaster-preview", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let rawFile = folder.appendingPathComponent(UUID().uuidString + ".rgba")
+    defer { try? FileManager.default.removeItem(at: rawFile) }
     let r = try await previewEngine.call(.object([
       "action": .string("render"), "body": .object([
         "path": .string(path), "params": p, "interactive": .bool(interactive),
-        "include_negative": .bool(false)
+        "include_negative": .bool(false), "raw_out": .string(rawFile.path)
       ])
     ]))
-    let decoded = await ImagePipeline.preview(r["bytes"])
+    let decoded: CGImage?
+    if !r["rawOut"].string.isEmpty {
+      decoded = await ImagePipeline.rawRGBA(rawFile, width: Int(r["width"].double), height: Int(r["height"].double))
+    } else {
+      decoded = await ImagePipeline.preview(r["bytes"])
+    }
     guard !Task.isCancelled, selected == path, parameterPath == path else { return }
     // Show intermediate tone feedback during a drag, but never stale geometry.
     guard ["rotate", "flip", "crop_rect", "level_angle"].allSatisfy({ p[$0] == params[$0] }) else { return }
     if !interactive && token != revision { return }
     preview = decoded.map { NSImage(cgImage: $0, size: .zero) }
+    latestPreviewCG = decoded
     histogram = r["histogram"]
     imageSize = CGSize(width: r["fullWidth"].double, height: r["fullHeight"].double)
     status = "\(URL(fileURLWithPath: path).lastPathComponent) · \(Int(imageSize.width)) × \(Int(imageSize.height))"
+    refreshVectorscope()
+  }
+  func refreshVectorscope() {
+    vectorscopeTask?.cancel()
+    guard let cg = latestPreviewCG else { vectorscope = nil; return }
+    let crop = DevelopViewport(crop: params["crop_rect"], editingCrop: false).rect
+    let zoom2 = vectorscopeZoom2x
+    let path = selected
+    vectorscopeTask = Task.detached(priority: .userInitiated) {
+      let trace = VectorscopeRenderer.render(from: cg, crop: crop, zoom2x: zoom2)
+      await MainActor.run { [weak self] in
+        guard let self, !Task.isCancelled, self.selected == path else { return }
+        self.vectorscope = trace
+      }
+    }
   }
   func queueNegative() {
     guard let path = selected, parameterPath == path, showNegative else { return }
@@ -959,13 +1051,15 @@ import UniformTypeIdentifiers
     }
     guard let path = selected else { return }
     let p = NSSavePanel()
-    p.allowedContentTypes = [exportFormat == "jpg" ? .jpeg : exportFormat == "png" ? .png : .tiff]
+    let isUHDR = exportFormat == "uhdr"
+    let fileExt = isUHDR ? "jpg" : exportFormat
+    p.allowedContentTypes = [(exportFormat == "jpg" || isUHDR) ? .jpeg : exportFormat == "png" ? .png : .tiff]
     p.nameFieldStringValue =
-      URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + "_pos." + exportFormat
+      URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + (isUHDR ? "_uhdr." : "_pos.") + fileExt
     guard p.runModal() == .OK, let u = p.url else { return }
     let settings = params
     busy = true
-    status = "正在导出全分辨率照片…"
+    status = isUHDR ? "正在生成 Ultra HDR Gain Map JPEG…" : "正在导出全分辨率照片…"
     Task {
       do {
         _ = try await exportPhoto(path, params: settings, to: u)
@@ -979,13 +1073,15 @@ import UniformTypeIdentifiers
     }
   }
   private func exportPhoto(_ path: String, params: J, to url: URL) async throws -> J {
-    try await engine.call(
+    let isUHDR = exportFormat == "uhdr"
+    return try await engine.call(
       .object([
         "action": .string("export"),
         "body": .object([
           "path": .string(path), "params": params, "out": .string(url.path),
           "bits": .number(exportFormat == "tif" ? Double(exportBits) : 8),
           "quality": .number(exportQuality), "resize": .number(exportResize),
+          "hdr": .bool(isUHDR), "hdr_headroom": .number(exportHDRHeadroom),
         ]),
       ]))
   }

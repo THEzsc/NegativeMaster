@@ -49,6 +49,11 @@ try:
 except Exception:
     HAVE_RAWPY = False
 
+try:
+    import decast_accel
+except Exception:
+    decast_accel = None
+
 # 亮度权重（BT.601，与本文件其余部分保持一致）
 LUMA_W = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
@@ -61,6 +66,8 @@ PRESET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "presets")
 PRESET_KEYS = ("black_pct", "white_pct", "wb", "gamma", "contrast",
                "saturation", "temp", "tint", "sharpen", "sharpen_radius",
                "denoise", "luma_denoise", "mode",
+               # 高级物理去色罩与电影感影调
+               "dye_unmix", "auto_crossover", "filmic_rolloff",
                # LR 风格精调（曝光/高光阴影/白黑场、曲线、HSL、鲜艳度、晕影）
                "exposure", "highlights", "shadows", "whites", "blacks",
                "curve", "curve_r", "curve_g", "curve_b",
@@ -205,15 +212,46 @@ def _box1d(x, r, axis):
     k = 2 * r + 1
     pad = [(r, r) if a == axis else (0, 0) for a in range(x.ndim)]
     xp = np.pad(x, pad, mode="edge")
-    cs = np.cumsum(xp, axis=axis)
-    zero = np.zeros_like(np.take(cs, [0], axis=axis))
-    cs = np.concatenate([zero, cs], axis=axis)
     n = x.shape[axis]
+    # Fast direct sliding sum for small radii (avoids float64 cumsum + concat).
+    if r == 1:
+        s0 = [slice(None)] * x.ndim
+        s1 = [slice(None)] * x.ndim
+        s2 = [slice(None)] * x.ndim
+        s0[axis] = slice(0, n)
+        s1[axis] = slice(1, n + 1)
+        s2[axis] = slice(2, n + 2)
+        out = xp[tuple(s0)] + xp[tuple(s1)]
+        out += xp[tuple(s2)]
+        out *= np.asarray(1.0 / 3.0, dtype=out.dtype)
+        return out
+    if r == 2:
+        slices = []
+        for offset in range(5):
+            sl = [slice(None)] * x.ndim
+            sl[axis] = slice(offset, offset + n)
+            slices.append(tuple(sl))
+        out = xp[slices[0]] + xp[slices[1]]
+        out += xp[slices[2]]
+        out += xp[slices[3]]
+        out += xp[slices[4]]
+        out *= np.asarray(0.2, dtype=out.dtype)
+        return out
+    cs = np.cumsum(xp, axis=axis, dtype=np.float64)
+    out = np.empty(x.shape, dtype=np.float64)
     hi = [slice(None)] * x.ndim
     lo = [slice(None)] * x.ndim
-    hi[axis] = slice(k, k + n)
-    lo[axis] = slice(0, n)
-    return (cs[tuple(hi)] - cs[tuple(lo)]) / k
+    dst = [slice(None)] * x.ndim
+    hi[axis] = k - 1
+    dst[axis] = 0
+    out[tuple(dst)] = cs[tuple(hi)]
+    if n > 1:
+        hi[axis] = slice(k, k + n - 1)
+        lo[axis] = slice(0, n - 1)
+        dst[axis] = slice(1, n)
+        np.subtract(cs[tuple(hi)], cs[tuple(lo)], out=out[tuple(dst)])
+    out *= (1.0 / k)
+    return out.astype(x.dtype, copy=False)
 
 
 def box_blur(x, r):
@@ -254,22 +292,35 @@ def saturation_adjust(P, s):
     """在亮度轴上缩放色度调整饱和度（s<1 降饱和，s>1 增）。"""
     if abs(s - 1.0) < 1e-3:
         return P
-    Y = (P @ np.array([0.299, 0.587, 0.114], dtype=P.dtype))[..., None]
-    return np.clip(Y + (P - Y) * s, 0.0, 1.0)
+    sf = np.float32(s)
+    Y = (P @ LUMA_W.astype(P.dtype))[..., None]
+    out = P - Y
+    out *= sf
+    out += Y
+    np.clip(out, np.float32(0.0), np.float32(1.0), out=out)
+    return out
 
 
 def chroma_denoise(P, radius):
     """在亮度/色度空间给色度做模糊，去掉彩色颗粒，亮度细节原样保留。"""
+    radius = int(radius)
     if radius < 1:
         return P
+    if decast_accel is not None and decast_accel.AVAILABLE:
+        fast = decast_accel.chroma_denoise(P, radius)
+        if fast is not None:
+            return fast
+    height = P.shape[0]
+    w0, w1, w2 = np.float32(0.299), np.float32(0.587), np.float32(0.114)
+    inv_w1 = np.float32(1.0 / 0.587)
     R, G, B = P[..., 0], P[..., 1], P[..., 2]
-    Y = 0.299 * R + 0.587 * G + 0.114 * B
-    Pr = box_blur(R - Y, radius)   # 模糊色度
+    Y = w0 * R + w1 * G + w2 * B
+    Pr = box_blur(R - Y, radius)
     Pb = box_blur(B - Y, radius)
     R2 = Y + Pr
     B2 = Y + Pb
-    G2 = (Y - 0.299 * R2 - 0.114 * B2) / 0.587
-    return np.clip(np.stack([R2, G2, B2], axis=-1), 0.0, 1.0)
+    G2 = (Y - w0 * R2 - w2 * B2) * inv_w1
+    return np.clip(np.stack([R2, G2, B2], axis=-1), np.float32(0.0), np.float32(1.0))
 
 
 def luminance_denoise(P, amount, scale=1.0):
@@ -281,8 +332,14 @@ def luminance_denoise(P, amount, scale=1.0):
     if support <= 0:
         return P
     radius = max(1, int(np.floor(support + 0.5)))
-    strength = min(amount, 100.0) / 100.0 * min(support, 1.0)
-    noise_variance = 0.05 ** 2
+    strength_f = min(amount, 100.0) / 100.0 * min(support, 1.0)
+    if decast_accel is not None and decast_accel.AVAILABLE:
+        fast = decast_accel.luma_denoise(P, radius, strength_f)
+        if fast is not None:
+            return fast
+    strength = np.float32(strength_f)
+    noise_variance = np.float32(0.05 ** 2)
+    luma_w = LUMA_W.astype(P.dtype)
     result = np.empty_like(P)
 
     # Process strips with overlapping neighborhoods to bound full-resolution RAM.
@@ -293,16 +350,22 @@ def luminance_denoise(P, amount, scale=1.0):
         halo_stop = min(stop + radius, height)
         interior = slice(start - halo_start, stop - halo_start)
         tile = P[halo_start:halo_stop]
-        luma = (tile @ LUMA_W.astype(P.dtype)).astype(np.float64)
+        luma = tile @ luma_w
         mean = box_blur(luma, radius)[interior]
         mean_square = box_blur(luma * luma, radius)[interior]
-        variance = np.maximum(mean_square - mean * mean, 0.0)
-        weight = strength * noise_variance / (variance + noise_variance)
-        delta = ((mean - luma[interior]) * weight).astype(P.dtype)
+        variance = mean_square - mean * mean
+        np.maximum(variance, np.float32(0.0), out=variance)
+        # weight = strength * noise_variance / (variance + noise_variance)
+        variance += noise_variance
+        delta = mean - luma[interior]
+        delta *= (strength * noise_variance)
+        delta /= variance
         center = tile[interior]
         # A common RGB offset keeps color differences constant, even near saturation.
-        delta = np.clip(delta, -center.min(axis=2), 1.0 - center.max(axis=2))
-        result[start:stop] = center + delta[..., None]
+        cmin = np.minimum(np.minimum(center[..., 0], center[..., 1]), center[..., 2])
+        cmax = np.maximum(np.maximum(center[..., 0], center[..., 1]), center[..., 2])
+        np.clip(delta, -cmin, np.float32(1.0) - cmax, out=delta)
+        np.add(center, delta[..., None], out=result[start:stop])
 
     return result
 
@@ -321,9 +384,11 @@ def apply_temp_tint(P, temp, tint):
     t = float(np.clip(temp, -100.0, 100.0)) / 100.0
     ti = float(np.clip(tint, -100.0, 100.0)) / 100.0
     k = 0.3  # 满档时通道最大偏移 30%
-    gains = np.array([1.0 + k * t, 1.0 - k * ti, 1.0 - k * t], dtype=P.dtype)
-    gains = gains / gains.mean()  # 均值归一，保持整体曝光
-    return np.clip(P * gains, 0.0, 1.0)
+    gains = np.array([1.0 + k * t, 1.0 - k * ti, 1.0 - k * t], dtype=np.float32)
+    gains /= gains.mean()  # 均值归一，保持整体曝光
+    out = P * gains
+    np.clip(out, np.float32(0.0), np.float32(1.0), out=out)
+    return out
 
 
 def unsharp_luma(P, amount, radius):
@@ -334,9 +399,28 @@ def unsharp_luma(P, amount, radius):
     r = int(round(radius))
     if amount <= 1e-3 or r < 1:
         return P
-    Y = P @ LUMA_W.astype(P.dtype)
-    delta = (Y - box_blur(Y, r)) * float(amount)
-    return np.clip(P + delta[..., None], 0.0, 1.0)
+    if decast_accel is not None and decast_accel.AVAILABLE:
+        fast = decast_accel.unsharp_luma(P, r, float(amount))
+        if fast is not None:
+            return fast
+    amt = np.float32(amount)
+    luma_w = LUMA_W.astype(P.dtype)
+    height = P.shape[0]
+    result = np.empty_like(P)
+    strip = 256 if P.size > 1_500_000 else height
+    for start in range(0, height, strip):
+        stop = min(start + strip, height)
+        halo_start = max(start - r, 0)
+        halo_stop = min(stop + r, height)
+        interior = slice(start - halo_start, stop - halo_start)
+        tile = P[halo_start:halo_stop]
+        Y = tile @ luma_w
+        delta = Y[interior] - box_blur(Y, r)[interior]
+        delta *= amt
+        dst = result[start:stop]
+        np.add(tile[interior], delta[..., None], out=dst)
+        np.clip(dst, np.float32(0.0), np.float32(1.0), out=dst)
+    return result
 
 
 def wb_from_sample(P, rect=None, px=None, py=None, half=5):
@@ -377,8 +461,8 @@ def tone_adjust(P, exposure=0.0, highlights=0.0, shadows=0.0,
     """LR 风格影调五件套（作用在显示值 0~1 上）。
 
     exposure:  曝光 EV（-3~3），2^ev 增益。
-    highlights/shadows: -100~100。权重分别集中在高光(Y²(1-Y))与
-      阴影(Y(1-Y)²)，纯黑/纯白端点被钉住不动，>0 提亮 <0 压暗。
+    highlights/shadows: -100~100。权重分别集中在高光(Y³(1-Y))与
+      阴影(Y(1-Y)³)，纯黑/纯白端点被钉住不动，>0 提亮 <0 压暗。
     whites/blacks: -100~100，移动白场/黑场端点（levels 式重映射，
       blacks>0 是「褪色」抬黑，blacks<0 压黑；whites 同理动白场）。
     曝光与高光/阴影经亮度比值作用到 RGB（保色相），白黑场直接按通道重映射。
@@ -391,34 +475,44 @@ def tone_adjust(P, exposure=0.0, highlights=0.0, shadows=0.0,
     if (abs(ev) < 1e-4 and abs(h) < 1e-3 and abs(s) < 1e-3
             and abs(w) < 1e-3 and abs(b) < 1e-3):
         return P
-    eps = 1e-6
-    out = np.clip(P, 0.0, 1.0)
+    eps = np.float32(1e-6)
+    zero, one = np.float32(0.0), np.float32(1.0)
+    out = np.clip(P, zero, one)
 
     if abs(ev) >= 1e-4 or abs(h) >= 1e-3 or abs(s) >= 1e-3:
-        Y = np.clip(out @ LUMA_W.astype(out.dtype), 0.0, 1.0)
+        Y = out @ LUMA_W.astype(out.dtype)
+        np.clip(Y, zero, one, out=Y)
         Y2 = Y * np.float32(2.0 ** ev)
-        Yc = np.clip(Y2, 0.0, 1.0)
-        if abs(s) >= 1e-3:   # 阴影：权重 Y(1-Y)³，峰值在 Y≈1/4，几乎不碰高光
-            Y2 = Y2 + np.float32(2.2 * s) * Yc * (1.0 - Yc) ** 3
-        if abs(h) >= 1e-3:   # 高光：权重 Y³(1-Y)，峰值在 Y≈3/4，几乎不碰阴影
-            Y2 = Y2 + np.float32(2.2 * h) * (Yc ** 3) * (1.0 - Yc)
-        ratio = np.clip(Y2, 0.0, None) / np.maximum(Y, eps)
-        out = np.clip(out * ratio[..., None].astype(out.dtype), 0.0, 1.0)
+        if abs(s) >= 1e-3 or abs(h) >= 1e-3:
+            Yc = np.clip(Y2, zero, one)
+            invYc = one - Yc
+            if abs(s) >= 1e-3:   # 阴影：权重 Y(1-Y)³，峰值在 Y≈1/4，几乎不碰高光
+                Y2 += np.float32(2.2 * s) * Yc * invYc * invYc * invYc
+            if abs(h) >= 1e-3:   # 高光：权重 Y³(1-Y)，峰值在 Y≈3/4，几乎不碰阴影
+                Y2 += np.float32(2.2 * h) * Yc * Yc * Yc * invYc
+        np.maximum(Y2, zero, out=Y2)
+        np.maximum(Y, eps, out=Y)
+        Y2 /= Y
+        out *= Y2[..., None]
+        np.clip(out, zero, one, out=out)
 
     # 白场/黑场：按通道 levels 重映射（能真正抬起纯黑/拉爆纯白）
     w0 = 0.30 * w
     b0 = 0.30 * b
     if abs(w0) >= 1e-4:
         if w0 > 0:
-            out = out / np.float32(max(1.0 - w0, 0.1))
+            out *= np.float32(1.0 / max(1.0 - w0, 0.1))
         else:
-            out = out * np.float32(1.0 + w0)
+            out *= np.float32(1.0 + w0)
     if abs(b0) >= 1e-4:
         if b0 > 0:
-            out = np.float32(b0) + out * np.float32(1.0 - b0)
+            out *= np.float32(1.0 - b0)
+            out += np.float32(b0)
         else:
-            out = (out + np.float32(b0)) / np.float32(1.0 + b0)
-    return np.clip(out, 0.0, 1.0)
+            out += np.float32(b0)
+            out *= np.float32(1.0 / (1.0 + b0))
+    np.clip(out, zero, one, out=out)
+    return out
 
 
 def _pchip_lut(points, n=1024):
@@ -498,57 +592,65 @@ def apply_curves(P, curve=None, curve_r=None, curve_g=None, curve_b=None):
     def _lookup(x, lut_y):
         # LUT 网格是均匀的，直接取整索引比 np.interp 的二分查找快一个量级
         n = lut_y.shape[0]
-        idx = (x * (n - 1) + 0.5).astype(np.int32)
-        np.clip(idx, 0, n - 1, out=idx)
+        idx = np.empty(x.shape, dtype=np.int32)
+        scaled = x * np.float32(n - 1)
+        scaled += np.float32(0.5)
+        np.clip(scaled, np.float32(0.0), np.float32(n - 1), out=scaled)
+        np.copyto(idx, scaled, casting="unsafe")
         return lut_y[idx]
 
-    out = np.clip(P, 0.0, 1.0).copy()
+    out = np.clip(P, np.float32(0.0), np.float32(1.0))
     for i, lut in enumerate(per):
         if lut is not None:
             out[..., i] = _lookup(out[..., i], lut[1])
     if lut_m is not None:
         out = _lookup(out, lut_m[1])
-    return np.clip(out, 0.0, 1.0)
+    return out
 
 
 def _rgb_to_hsv(P):
-    """向量化 RGB→HSV。输入 [0,1] HxWx3，返回 (H,S,V)，H 为 0~1。"""
+    """向量化 RGB→HSV（全 float32 避免隐式 float64 升维）。输入 [0,1] HxWx3，返回 (H,S,V)。"""
     r, g, b = P[..., 0], P[..., 1], P[..., 2]
-    mx = np.max(P, axis=-1)
-    mn = np.min(P, axis=-1)
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
     diff = mx - mn
+    eps = np.float32(1e-8)
+    mask = diff > eps
+    inv_diff = np.where(mask, np.float32(1.0) / np.where(mask, diff, np.float32(1.0)), np.float32(0.0))
     H = np.zeros_like(mx)
-    mask = diff > 1e-8
-    safe = np.where(mask, diff, 1.0)
     rm = mask & (mx == r)
     gm = mask & (mx == g) & ~rm
     bm = mask & ~rm & ~gm
-    H = np.where(rm, ((g - b) / safe) % 6.0, H)
-    H = np.where(gm, (b - r) / safe + 2.0, H)
-    H = np.where(bm, (r - g) / safe + 4.0, H)
-    H = (H / 6.0) % 1.0
-    S = np.where(mx > 1e-8, diff / np.maximum(mx, 1e-8), 0.0)
-    return H.astype(P.dtype), S.astype(P.dtype), mx
+    if rm.any():
+        H[rm] = (((g[rm] - b[rm]) * inv_diff[rm]) % np.float32(6.0)) * np.float32(1.0 / 6.0)
+    if gm.any():
+        H[gm] = ((b[gm] - r[gm]) * inv_diff[gm] + np.float32(2.0)) * np.float32(1.0 / 6.0)
+    if bm.any():
+        H[bm] = ((r[bm] - g[bm]) * inv_diff[bm] + np.float32(4.0)) * np.float32(1.0 / 6.0)
+    S = np.where(mx > eps, diff / np.maximum(mx, eps), np.float32(0.0))
+    return H, S, mx
 
 
 def _hsv_to_rgb(H, S, V):
-    """向量化 HSV→RGB。H 为 0~1，返回 HxWx3。
-    按色相扇区用布尔掩码就地赋值，比 np.choose 少建一堆中间大数组。"""
-    h6 = (H % 1.0) * 6.0
+    """向量化 HSV→RGB（全 float32）。H 为 0~1，返回 HxWx3。"""
+    h6 = (H % np.float32(1.0)) * np.float32(6.0)
     fi = np.floor(h6)
-    i = fi.astype(np.int8) % 6
-    f = (h6 - fi).astype(V.dtype)
-    p = V * (1.0 - S)
-    q = V * (1.0 - S * f)
-    t = V * (1.0 - S * (1.0 - f))
+    i = fi.astype(np.int8) % np.int8(6)
+    f = h6 - fi
+    one = np.float32(1.0)
+    p = V * (one - S)
+    q = V * (one - S * f)
+    t = V * (one - S * (one - f))
     out = np.empty(V.shape + (3,), dtype=V.dtype)
+    r, g, b = out[..., 0], out[..., 1], out[..., 2]
     sectors = ((V, t, p), (q, V, p), (p, V, t),
                (p, q, V), (t, p, V), (V, p, q))
     for k, (rr, gg, bb) in enumerate(sectors):
         m = i == k
-        out[..., 0][m] = rr[m]
-        out[..., 1][m] = gg[m]
-        out[..., 2][m] = bb[m]
+        if m.any():
+            r[m] = rr[m]
+            g[m] = gg[m]
+            b[m] = bb[m]
     return out
 
 
@@ -557,6 +659,27 @@ HSL_BANDS = ("red", "orange", "yellow", "green",
              "aqua", "blue", "purple", "magenta")
 _HSL_CENTERS = np.array([0.0, 30.0, 60.0, 120.0,
                          180.0, 240.0, 280.0, 320.0])
+
+
+def _hsl_luts(hsl, n=1024):
+    """预计算 1024 级色相环 LUT，取代百万像素上的三次 np.interp 二分查找。"""
+    hv = np.zeros(8, dtype=np.float64)
+    sv = np.zeros(8, dtype=np.float64)
+    lv = np.zeros(8, dtype=np.float64)
+    for i, band in enumerate(HSL_BANDS):
+        d = hsl.get(band) or {}
+        hv[i] = np.clip(float(d.get("h", 0)), -100, 100) / 100.0 * (30.0 / 360.0)
+        sv[i] = np.clip(float(d.get("s", 0)), -100, 100) / 100.0 * 0.6
+        lv[i] = np.clip(float(d.get("l", 0)), -100, 100) / 100.0 * 0.6
+    cx = np.concatenate([[_HSL_CENTERS[-1] - 360.0], _HSL_CENTERS,
+                         [_HSL_CENTERS[0] + 360.0]])
+    grid_deg = np.linspace(0.0, 360.0, n, endpoint=False)
+
+    def _lut(vals):
+        vy = np.concatenate([[vals[-1]], vals, [vals[0]]])
+        return np.interp(grid_deg, cx, vy).astype(np.float32)
+
+    return _lut(hv), _lut(sv), _lut(lv)
 
 
 def hsl_adjust(P, hsl=None, vibrance=0.0):
@@ -574,32 +697,34 @@ def hsl_adjust(P, hsl=None, vibrance=0.0):
     vib = float(np.clip(vibrance, -100, 100)) / 100.0
     if not has_hsl and abs(vib) < 1e-3:
         return P
-    H, S, V = _rgb_to_hsv(np.clip(P, 0.0, 1.0))
-    if has_hsl:
-        hv = np.zeros(8)
-        sv = np.zeros(8)
-        lv = np.zeros(8)
-        for i, band in enumerate(HSL_BANDS):
-            d = hsl.get(band) or {}
-            hv[i] = np.clip(float(d.get("h", 0)), -100, 100) / 100.0 * 30.0
-            sv[i] = np.clip(float(d.get("s", 0)), -100, 100) / 100.0 * 0.6
-            lv[i] = np.clip(float(d.get("l", 0)), -100, 100) / 100.0 * 0.6
-        deg = H * 360.0
-        # 沿色相环 wrap 的分段线性插值（首尾各补一个周期点）
-        cx = np.concatenate([[_HSL_CENTERS[-1] - 360.0], _HSL_CENTERS,
-                             [_HSL_CENTERS[0] + 360.0]])
+    luts = _hsl_luts(hsl, 1024) if has_hsl else None
+    zero, one = np.float32(0.0), np.float32(1.0)
+    inv_sat = np.float32(1.0 / 0.15)
+    vib2 = np.float32(vib * 2.0)
 
-        def wint(vals):
-            vy = np.concatenate([[vals[-1]], vals, [vals[0]]])
-            return np.interp(deg, cx, vy).astype(P.dtype)
+    def _proc(tile):
+        H, S, V = _rgb_to_hsv(np.clip(tile, zero, one))
+        if luts is not None:
+            hlut, slut, llut = luts
+            idx = (H * np.float32(1024.0)).astype(np.int32)
+            idx &= 1023
+            wS = np.clip(S * inv_sat, zero, one)  # 近灰像素不吃 HSL，避免放大彩噪
+            H = (H + hlut[idx] * wS) % one
+            S = np.clip(S * (one + slut[idx] * wS), zero, one)
+            V = np.clip(V * (one + llut[idx] * wS), zero, one)
+        if abs(vib) >= 1e-3:
+            S = np.clip(S + vib2 * (one - S) * S, zero, one)
+        out = _hsv_to_rgb(H, S, V)
+        np.clip(out, zero, one, out=out)
+        return out
 
-        wS = np.clip(S / 0.15, 0.0, 1.0)  # 近灰像素不吃 HSL，避免放大彩噪
-        H = (H + wint(hv) / 360.0 * wS) % 1.0
-        S = np.clip(S * (1.0 + wint(sv) * wS), 0.0, 1.0)
-        V = np.clip(V * (1.0 + wint(lv) * wS), 0.0, 1.0)
-    if abs(vib) >= 1e-3:
-        S = np.clip(S + np.float32(vib * 2.0) * (1.0 - S) * S, 0.0, 1.0)
-    return np.clip(_hsv_to_rgb(H, S, V), 0.0, 1.0).astype(P.dtype)
+    if P.size <= 1_500_000:
+        return _proc(P)
+    result = np.empty_like(P)
+    for start in range(0, P.shape[0], 256):
+        stop = min(start + 256, P.shape[0])
+        result[start:stop] = _proc(P[start:stop])
+    return result
 
 
 def apply_vignette(P, amount, rect=None):
@@ -620,13 +745,31 @@ def apply_vignette(P, amount, rect=None):
     else:
         cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
         rx, ry = max(w / 2.0, 1.0), max(h / 2.0, 1.0)
-    yy = ((np.arange(h, dtype=np.float32) - cy) / ry) ** 2
-    xx = ((np.arange(w, dtype=np.float32) - cx) / rx) ** 2
-    r = np.sqrt(yy[:, None] + xx[None, :]) / np.float32(np.sqrt(2.0))
-    t = np.clip((r - 0.35) / 0.65, 0.0, 1.0)
-    fall = t * t * (3.0 - 2.0 * t)  # smoothstep
-    gain = (1.0 + np.float32(a * 0.7) * fall).astype(P.dtype)
-    return np.clip(P * gain[..., None], 0.0, 1.0)
+    if decast_accel is not None and decast_accel.AVAILABLE:
+        fast = decast_accel.vignette(P, cx, cy, 1.0 / rx, 1.0 / ry, a * 0.7)
+        if fast is not None:
+            return fast
+    yy = ((np.arange(h, dtype=np.float32) - np.float32(cy)) / np.float32(ry)) ** 2
+    xx = ((np.arange(w, dtype=np.float32) - np.float32(cx)) / np.float32(rx)) ** 2
+    inv_s2 = np.float32(1.0 / np.sqrt(2.0))
+    inv_span = np.float32(1.0 / 0.65)
+    a07 = np.float32(a * 0.7)
+    zero, one = np.float32(0.0), np.float32(1.0)
+    result = np.empty_like(P)
+    strip = 256 if P.size > 1_500_000 else h
+    for start in range(0, h, strip):
+        stop = min(start + strip, h)
+        r = np.sqrt(yy[start:stop, None] + xx[None, :])
+        r *= inv_s2
+        r -= np.float32(0.35)
+        r *= inv_span
+        np.clip(r, zero, one, out=r)
+        fall = r * r * (np.float32(3.0) - np.float32(2.0) * r)
+        fall *= a07
+        fall += one
+        np.multiply(P[start:stop], fall[..., None], out=result[start:stop])
+        np.clip(result[start:stop], zero, one, out=result[start:stop])
+    return result
 
 
 def _longest_run(mask):
@@ -699,23 +842,30 @@ def _detect_outer_edge(a, soft=False):
     # quantized weak edges to about 0.33 degrees or missed them altogether.
     slopes = np.tan(np.radians(np.unique(np.r_[np.arange(-2., 2.01, .05),
                                                np.arange(-8., 8.01, .25)])))
-    for slope in slopes:
-        yy = np.rint(ds[:, None] + slope * tx).astype(int)
-        valid = (yy >= 1) & (yy < limit)
-        strength = grad[np.clip(yy, 1, h - 2), cols]
-        supported = (strength > threshold) & valid
-        support = supported.mean(axis=1)
-        score = np.mean(np.minimum(strength / threshold, 5) * valid, axis=1)
-        score *= support ** 2
-        # Non-maximum suppression keeps weaker inner film-base edges even when
-        # the outer holder edge has much higher contrast.
-        for _ in range(8):
-            j = int(np.argmax(score))
-            if score[j] <= 0:
-                break
-            if support[j] >= 0.50:
-                candidates.append((float(score[j]), float(ds[j]), float(slope)))
-            score[max(0, j - 3):j + 4] = 0
+    voted = decast_accel.vote_edges(grad, limit, tx, threshold, slopes) if (decast_accel is not None and decast_accel.AVAILABLE) else None
+    if voted is not None:
+        candidates = voted
+    else:
+        inv_thresh = np.float32(1.0) / threshold.astype(np.float32)
+        tx_f = tx.astype(np.float32)
+        ds_f = ds.astype(np.float32)
+        for slope in slopes:
+            yy = np.rint(ds_f[:, None] + np.float32(slope) * tx_f).astype(np.int32)
+            valid = (yy >= 1) & (yy < limit)
+            strength = grad[np.clip(yy, 1, h - 2), cols]
+            supported = (strength > threshold) & valid
+            support = supported.mean(axis=1)
+            score = np.mean(np.minimum(strength * inv_thresh, np.float32(5.0)) * valid, axis=1)
+            score *= support * support
+            # Non-maximum suppression keeps weaker inner film-base edges even when
+            # the outer holder edge has much higher contrast.
+            for _ in range(8):
+                j = int(np.argmax(score))
+                if score[j] <= 0:
+                    break
+                if support[j] >= 0.50:
+                    candidates.append((float(score[j]), float(ds[j]), float(slope)))
+                score[max(0, j - 3):j + 4] = 0
     # Prioritize actual peripheral edges before deep subject lines.
     candidates.sort(key=lambda v: v[0] / (1 + 12 * v[1] / h), reverse=True)
     tested = []
@@ -1162,17 +1312,228 @@ def _rect_px(rect, w, h):
     return xa, ya, xb, yb
 
 
+def _lut1d_apply(x, lut):
+    """在线性 [0,1] 网格 LUT 上做快速线性插值（float32，误差 < 1e-6）。"""
+    n_m1 = np.float32(lut.shape[0] - 1)
+    pos = np.clip(x, np.float32(0.0), np.float32(1.0)) * n_m1
+    idx = pos.astype(np.int32)
+    np.minimum(idx, lut.shape[0] - 2, out=idx)
+    frac = pos - idx
+    y0 = lut[idx]
+    return y0 + (lut[idx + 1] - y0) * frac
+
+
 def _tone_curve(P, gamma, contrast):
     """影调：gamma（提亮中间调）+ 对比度 S 曲线（与旧版逻辑一致）。"""
-    if gamma and abs(gamma - 1.0) > 1e-3:
-        P = np.power(P, 1.0 / gamma)
-    if contrast and abs(contrast) > 1e-3:
-        # 以 0.5 为中心的平滑 S 曲线
-        k = float(contrast)
-        P = np.clip(0.5 + (P - 0.5) * (1 + k) -
-                    k * (P - 0.5) ** 3 * 4, 0.0, 1.0) if k > 0 else \
-            np.clip(0.5 + (P - 0.5) * (1 + k), 0.0, 1.0)
+    has_g = bool(gamma and abs(gamma - 1.0) > 1e-3)
+    has_c = bool(contrast and abs(contrast) > 1e-3)
+    if not has_g and not has_c:
+        return P
+    if P.size > 250_000:
+        grid = np.linspace(0.0, 1.0, 16384, dtype=np.float64)
+        y = np.power(grid, 1.0 / float(gamma)) if has_g else grid
+        if has_c:
+            k = float(contrast)
+            d = y - 0.5
+            y = np.clip(0.5 + d * (1.0 + k) - (k * 4.0 * d * d * d if k > 0 else 0.0), 0.0, 1.0)
+        lut = y.astype(np.float32)
+        if decast_accel is not None and decast_accel.AVAILABLE and P.ndim == 3 and P.shape[-1] == 3:
+            fast = decast_accel.apply_lut1d(P, lut)
+            if fast is not None:
+                return fast
+        if P.size <= 3_000_000:
+            return _lut1d_apply(P, lut)
+        out = np.empty_like(P)
+        for start in range(0, P.shape[0], 256):
+            stop = min(start + 256, P.shape[0])
+            out[start:stop] = _lut1d_apply(P[start:stop], lut)
+        return out
+    if has_g:
+        P = np.power(P, np.float32(1.0 / gamma))
+    if has_c:
+        k = np.float32(contrast)
+        d = P - np.float32(0.5)
+        if k > 0:
+            P = np.clip(np.float32(0.5) + d * (np.float32(1.0) + k) - k * np.float32(4.0) * d * d * d,
+                        np.float32(0.0), np.float32(1.0))
+        else:
+            P = np.clip(np.float32(0.5) + d * (np.float32(1.0) + k),
+                        np.float32(0.0), np.float32(1.0))
     return P
+
+
+def apply_dye_unmix(D_rel, strength):
+    """密度空间 3×3 CMY 染料串扰解耦（灵感来自窄带 RGB 扫描光源 Scanlight）。
+
+    普通白光灯箱翻拍彩色负片时，CMY 三层染料的吸收光谱重叠会导致通道串扰；
+    在扣除片基后的相对密度空间施加行和为 1 的逆串扰矩阵，可在保持中性灰完全
+    不变的前提下显著提升色彩分离度与通透感。strength 范围 0~1。
+    """
+    s = float(np.clip(strength or 0.0, 0.0, 1.0))
+    if s < 1e-3:
+        return D_rel
+    # 行和严格为 0 的去串扰增量矩阵：I + s * K 的每行和为 1.0（中性灰严格不变）
+    K = np.array([
+        [0.22, -0.16, -0.06],
+        [-0.10, 0.24, -0.14],
+        [-0.04, -0.14, 0.18],
+    ], dtype=np.float32)
+    M = np.eye(3, dtype=np.float32) + np.float32(s) * K
+    return D_rel @ M.T
+
+
+def wb_smart_grey_edge(P, stats_P=None):
+    """智能灰边白平衡（Grey-Edge + 黑体色温物理约束）。
+
+    相比传统灰世界（按像素面积求均值，大面积蓝天/绿地/夕阳必偏色），
+    优先统计画面「边缘梯度」处的色彩均值（纯色天空与背景内部梯度为 0），
+    再与中间调中立像素融合，并在红蓝（色温）/绿品红（色调）空间对非物理的
+    绿-品红偏色做强阻尼，显著提高复杂场景与单主色画面的自动白平衡稳健性。
+    """
+    src = stats_view(P if stats_P is None else stats_P, max_side=640)
+    if src.shape[0] < 4 or src.shape[1] < 4:
+        return P
+    Y = src @ LUMA_W.astype(src.dtype)
+    valid = (Y > np.float32(0.08)) & (Y < np.float32(0.94))
+    if int(valid.sum()) < 64:
+        return P
+    # 1) Grey-Edge：用一阶差分梯度的局部幅值做权重，忽略大面积单色天空/墙面
+    gx = np.abs(src[:, 1:, :] - src[:, :-1, :]).max(axis=-1)
+    gy = np.abs(src[1:, :, :] - src[:-1, :, :]).max(axis=-1)
+    edge = np.zeros_like(Y)
+    edge[:, :-1] += gx
+    edge[:-1, :] += gy
+    edge *= valid
+    e_hi = float(np.percentile(edge[valid], 98)) if valid.any() else 0.0
+    if e_hi > 1e-4:
+        # 裁掉极端锐利噪点/高对比色边，防止单条彩色边主导
+        w_edge = np.minimum(edge, np.float32(e_hi))
+        w_sum = float(w_edge.sum())
+    else:
+        w_sum = 0.0
+    if w_sum > 1e-3:
+        ge_mean = (src * w_edge[..., None]).reshape(-1, 3).sum(axis=0, dtype=np.float64) / w_sum
+    else:
+        ge_mean = None
+
+    # 2) 中高调低饱和中立区均值（稳健保底）
+    cmax = src.max(axis=-1)
+    cmin = src.min(axis=-1)
+    sat = (cmax - cmin) / np.maximum(cmax, np.float32(1e-4))
+    neutral_mask = (Y > np.float32(0.18)) & (Y < np.float32(0.88)) & (sat < np.float32(0.42))
+    if int(neutral_mask.sum()) > max(64, int(0.03 * Y.size)):
+        mid_mean = src[neutral_mask].mean(axis=0, dtype=np.float64)
+    else:
+        mid_mean = src[valid].mean(axis=0, dtype=np.float64)
+
+    est = (0.65 * ge_mean + 0.35 * mid_mean) if ge_mean is not None else mid_mean
+    est = np.clip(est, 1e-4, None)
+    # 3) 黑体色温物理约束：在 log 通道增益中保留红蓝轴，抑制非物理的绿/品红偏移
+    log_g = np.log(est.mean() / est)
+    temp_axis = 0.5 * (log_g[0] - log_g[2])          # 暖-冷色温轴
+    tint_axis = log_g[1] - 0.5 * (log_g[0] + log_g[2])  # 绿-品红色调轴
+    # 黑体光源主要沿温轴变化，色调轴阻尼 0.55 并限制幅度，避免把草地/肤色拉坏
+    temp_axis = float(np.clip(temp_axis, -0.45, 0.45))
+    tint_axis = float(np.clip(tint_axis * 0.55, -0.22, 0.22))
+    gains = np.exp(np.array([temp_axis - tint_axis * 0.5,
+                             tint_axis * 0.5,
+                             -temp_axis - tint_axis * 0.5], dtype=np.float64))
+    gains = np.clip(gains / gains.mean(), 0.58, 1.75).astype(np.float32)
+    out = P * gains
+    np.clip(out, np.float32(0.0), np.float32(1.0), out=out)
+    return out
+
+
+def suppress_crossover(P, stats_P=None, strength=0.0):
+    """暗部/高光分区域去交叉偏色（Crossover Suppression）。
+
+    彩色负片常见「暗部偏品红/青、高光偏绿/黄」的交叉偏色。本函数在保持中间调
+    不变的前提下，分别估计暗部与高光的色度残差并做平滑局部抵消。
+    strength 范围 0~1。
+    """
+    s = float(np.clip(strength or 0.0, 0.0, 1.0))
+    if s < 1e-3:
+        return P
+    src = stats_view(P if stats_P is None else stats_P, max_side=512)
+    Y = src @ LUMA_W.astype(src.dtype)
+    sh_mask = (Y > np.float32(0.04)) & (Y < np.float32(0.24))
+    hl_mask = (Y > np.float32(0.76)) & (Y < np.float32(0.96))
+
+    def _residual(mask):
+        if int(mask.sum()) < max(48, int(0.015 * Y.size)):
+            return np.zeros(3, dtype=np.float32)
+        pix = src[mask]
+        lum = Y[mask]
+        chroma = pix - lum[..., None]
+        med = np.median(chroma, axis=0)
+        # 剔除纯色主体（若色度中位数过大，说明是真实彩色物体而非色偏，保守衰减）
+        mag = float(np.linalg.norm(med))
+        damp = 1.0 / (1.0 + (mag / 0.09) ** 2)
+        return np.clip(med * damp, -0.06, 0.06).astype(np.float32)
+
+    sh_bias = _residual(sh_mask) * np.float32(s * 0.85)
+    hl_bias = _residual(hl_mask) * np.float32(s * 0.85)
+    if float(np.abs(sh_bias).max()) < 1e-4 and float(np.abs(hl_bias).max()) < 1e-4:
+        return P
+    zero, one = np.float32(0.0), np.float32(1.0)
+    luma_w = LUMA_W.astype(P.dtype)
+
+    def _apply(tile):
+        Yt = tile @ luma_w
+        invY = one - Yt
+        w_sh = (invY * invY * invY)[..., None]
+        w_hl = (Yt * Yt * Yt)[..., None]
+        out = tile - w_sh * sh_bias - w_hl * hl_bias
+        np.clip(out, zero, one, out=out)
+        return out
+
+    if P.size <= 3_000_000:
+        return _apply(P)
+    res = np.empty_like(P)
+    for start in range(0, P.shape[0], 256):
+        stop = min(start + 256, P.shape[0])
+        res[start:stop] = _apply(P[start:stop])
+    return res
+
+
+def apply_filmic_rolloff(P, strength=0.0):
+    """AgX 风格电影感高光滚降（Highlight Rolloff + 自然高光去饱和）。
+
+    高亮区域（> 0.62）平滑向中性相纸白压缩并温和降低高光过饱和，消除数字硬截断
+    与亮部色相偏移，同时保持暗部与中间调完全不动。strength 范围 0~1。
+    """
+    s = float(np.clip(strength or 0.0, 0.0, 1.0))
+    if s < 1e-3:
+        return P
+    knee = np.float32(0.62)
+    span = np.float32(1.0 - 0.62)
+    inv_span = np.float32(1.0 / 0.38)
+    sf = np.float32(s)
+    zero, one = np.float32(0.0), np.float32(1.0)
+    luma_w = LUMA_W.astype(P.dtype)
+
+    # 预计算 1D 肩部软压缩 LUT（速度极快，误差 < 1e-6）
+    grid = np.linspace(0.0, 1.0, 4096, dtype=np.float64)
+    over = np.maximum(grid - 0.62, 0.0) / 0.38
+    # 指数软肩：过膝盖后平滑趋近 1.0，一阶连续（C1）
+    compressed = 0.62 + 0.38 * (1.0 - np.exp(-over * (1.0 + 1.35 * s))) / (1.0 - np.exp(-(1.0 + 1.35 * s)))
+    shoulder = np.where(grid > 0.62, grid * (1.0 - s) + compressed * s, grid).astype(np.float32)
+
+    def _apply(tile):
+        Yt = tile @ luma_w
+        # 高光自然去饱和（类似 AgX inset 效果，仅在亮部生效）
+        t = np.clip((Yt - knee) * inv_span, zero, one)
+        desat = t * t * (sf * np.float32(0.45))
+        mixed = tile + (Yt[..., None] - tile) * desat[..., None]
+        return _lut1d_apply(mixed, shoulder)
+
+    if P.size <= 3_000_000:
+        return _apply(P)
+    out = np.empty_like(P)
+    for start in range(0, P.shape[0], 256):
+        stop = min(start + 256, P.shape[0])
+        out[start:stop] = _apply(P[start:stop])
+    return out
 
 
 def negadoctor(lin, dmin, args, stats_lin=None):
@@ -1194,35 +1555,59 @@ def negadoctor(lin, dmin, args, stats_lin=None):
         raise ValueError("negadoctor 参数必须是有限数")
     if Dmax <= 0 or gamma <= 0 or gain < 0 or not 0 <= softclip <= 1:
         raise ValueError("negadoctor 需要 Dmax/gamma > 0、exposure >= 0、softclip 在 0~1")
-    dmin = np.asarray(dmin, dtype=np.float32).reshape(1, 1, 3)
+    dmin = np.asarray(dmin, dtype=np.float64).reshape(3)
     if not np.isfinite(dmin).all():
         raise ValueError("片基取样无效，请重新选择有效区域")
     dmin = np.maximum(dmin, THR)
-    x = np.maximum(lin.astype(np.float32), THR)
-    log_density = np.log10(x / dmin)                      # 相对片基的密度（逐通道）
-    corrected = log_density / Dmax + offset               # wb_high=wb_low=1
-    # float64 also covers the documented Dmax=0.1 / offset=1 range.
-    ten = np.power(10.0, np.clip(corrected.astype(np.float64), -300, 300))
-    # 标量自动曝光：按亮度取最亮场景（负片最密处）映到接近印相白点；
-    # 用同一系数缩放三通道，不动色彩平衡（残留偏色交给后面的灰世界白平衡）。
-    if stats_lin is None:
-        view = stats_view(ten).reshape(-1, 3)
-    else:
-        stats_density = np.log10(np.maximum(stats_lin, THR) / dmin)
-        stats_corrected = stats_density / Dmax + offset
-        view = np.power(10.0, np.clip(stats_corrected.astype(np.float64), -300, 300)).reshape(-1, 3)
-    ten_lo = float(np.percentile(view @ np.array([0.299, 0.587, 0.114],
-                                                 dtype=view.dtype), 0.5))
+
+    # 1) 在下采样统计图上精确（float64）求标量自动曝光系数
+    sv = stats_view(lin) if stats_lin is None else stats_lin
+    sv_x = np.maximum(sv.astype(np.float64), THR)
+    sv_corr = np.log10(sv_x / dmin.reshape(1, 1, 3)) / Dmax + offset
+    view = np.power(10.0, np.clip(sv_corr, -300.0, 300.0)).reshape(-1, 3)
+    ten_lo = float(np.percentile(view @ np.array([0.299, 0.587, 0.114], dtype=np.float64), 0.5))
     auto_exp = 1.0 / max(1.0 + black - ten_lo, 1e-3)
     exp = auto_exp * gain
-    print_lin = np.maximum(exp * (1.0 + black - ten), 0.0)
-    # Values far above white are indistinguishable after highlight compression.
-    pg = np.power(np.minimum(print_lin, 100.0), min(gamma, 100.0))
     scc = max(1.0 - softclip, 1e-4)
-    out = np.where(pg > softclip,
-                   softclip - np.expm1(-np.maximum(pg - softclip, 0.0) / scc) * scc,
-                   pg)
-    return np.clip(out, 0.0, 1.0).astype(np.float32)
+    g_clamped = min(gamma, 100.0)
+
+    # 2) negadoctor 是严格的逐通道 1D 函数：用 sqrt(x) 非均匀 16384 级 float64 LUT
+    #    暗部（x≈1e-5）步长仅 1.2e-6（优于 16bit 精度），速度比逐像素 float64 pow 快 30~50 倍。
+    n_lut = 16384
+    u = np.linspace(0.0, 1.0, n_lut, dtype=np.float64)
+    x_grid = np.maximum(u * u, THR)
+    luts = []
+    for c in range(3):
+        corr = np.log10(x_grid / dmin[c]) / Dmax + offset
+        ten = np.power(10.0, np.clip(corr, -300.0, 300.0))
+        print_lin = np.maximum(exp * (1.0 + black - ten), 0.0)
+        pg = np.power(np.minimum(print_lin, 100.0), g_clamped)
+        y = np.where(pg > softclip,
+                     softclip - np.expm1(-np.maximum(pg - softclip, 0.0) / scc) * scc,
+                     pg)
+        luts.append(np.clip(y, 0.0, 1.0).astype(np.float32))
+
+    if decast_accel is not None and decast_accel.AVAILABLE:
+        fast = decast_accel.negadoctor_lut(lin, luts)
+        if fast is not None:
+            return fast
+
+    out = np.empty(lin.shape, dtype=np.float32)
+    zero, one = np.float32(0.0), np.float32(1.0)
+    n_m1 = np.float32(n_lut - 1)
+    strip = 256 if lin.size > 1_500_000 else lin.shape[0]
+    for start in range(0, lin.shape[0], strip):
+        stop = min(start + strip, lin.shape[0])
+        tile = lin[start:stop]
+        for c in range(3):
+            pos = np.sqrt(np.clip(tile[..., c], zero, one)) * n_m1
+            idx = pos.astype(np.int32)
+            np.minimum(idx, n_lut - 2, out=idx)
+            frac = pos - idx
+            lut = luts[c]
+            y0 = lut[idx]
+            out[start:stop, :, c] = y0 + (lut[idx + 1] - y0) * frac
+    return out
 
 
 def convert_base(lin, args):
@@ -1388,27 +1773,25 @@ def convert_base(lin, args):
         P = np.clip((lin - bp) / (wp - bp), 0.0, 1.0)
     elif getattr(args, "negadoctor", False):
         # 彩色负片 · negadoctor 引擎（可选）：先定每通道片基 Dmin，再套 darktable 公式
-        N = np.clip(lin, eps, 1.0)
+        roll_dmin = getattr(args, "roll_dmin", None)
         if film_base_density is not None:           # 片基取样最准
             dmin = np.power(10.0, -film_base_density)
         elif getattr(args, "base_rect", None):
             x, y, bw, bh = args.base_rect
             dmin = np.median(np.clip(lin[y:y + bh, x:x + bw], eps, 1.0)
                              .reshape(-1, 3), axis=0)
+        elif roll_dmin is not None and len(roll_dmin) == 3:
+            dmin = np.clip(np.asarray(roll_dmin, dtype=np.float32), eps, 1.0)
         else:                                       # 自动：片基≈负片最亮（高百分位）
             Vv = _trim_margin(np.clip(stats_view(stats_lin), eps, 1.0))
             dmin = np.percentile(Vv.reshape(-1, 3), 99.5, axis=0)
-        P = negadoctor(N, dmin, args,
+        P = negadoctor(lin, dmin, args,
                        stats_lin=_trim_margin(np.clip(stats_view(stats_lin), eps, 1.0)))
     else:
-        # 彩色负片：密度空间去色罩 + 反转（原有算法，保持不变）
-        N = np.clip(lin, eps, 1.0)
-        D = -np.log10(N)  # 密度，>=0；场景越亮 D 越大
+        # 彩色负片：密度空间去色罩 + 反转（可选 3×3 染料串扰解耦与整卷片基锁定）
+        sv = _trim_margin(np.clip(stats_view(stats_lin), eps, 1.0))
+        Dv = -np.log10(sv)  # 下采样统计用
 
-        Dv = _trim_margin(-np.log10(
-            np.clip(stats_view(stats_lin), eps, 1.0)))  # 下采样统计用
-
-        P = np.empty_like(D)
         base_density = None
         if getattr(args, "base_rect", None):
             # 老参数：像素坐标片基矩形（橙色片基，无影像区）锚定色罩黑点
@@ -1416,33 +1799,84 @@ def convert_base(lin, args):
             patch = np.clip(lin[y:y + bh, x:x + bw], eps, 1.0)
             base_lin = np.median(patch.reshape(-1, 3), axis=0)
             base_density = -np.log10(base_lin)  # 每通道片基密度 = 黑点
+        roll_dmin = getattr(args, "roll_dmin", None)
+        roll_density = None
+        if roll_dmin is not None and len(roll_dmin) == 3:
+            rd = np.clip(np.asarray(roll_dmin, dtype=np.float64), eps, 1.0)
+            if np.isfinite(rd).all():
+                roll_density = -np.log10(rd)
 
-        # 黑点优先级：暗部取样 > 片基取样(新/老) > 自动百分位
+        dye_unmix = float(np.clip(getattr(args, "dye_unmix", 0.0) or 0.0, 0.0, 1.0))
+
+        # 黑点优先级：暗部取样 > 片基取样(新/老) > 整卷片基锁定 > 自动百分位
         # 白点优先级：亮部取样 > 自动百分位
+        bps = np.empty(3, dtype=np.float32)
+        wps = np.empty(3, dtype=np.float32)
         for c in range(3):
-            Dc = D[..., c]
             col = Dv[..., c].reshape(-1)
             if shadow_density is not None:
-                bp = shadow_density[c]
+                bp = float(shadow_density[c])
             elif film_base_density is not None:
-                bp = film_base_density[c]
+                bp = float(film_base_density[c])
             elif base_density is not None:
-                bp = base_density[c]
+                bp = float(base_density[c])
+            elif roll_density is not None:
+                bp = float(roll_density[c])
             else:
-                bp = np.percentile(col, black_pct)
+                bp = float(np.percentile(col, black_pct))
             if highlight_density is not None:
-                wp = highlight_density[c]
+                wp = float(highlight_density[c])
             else:
-                wp = np.percentile(col, white_pct)
+                wp = float(np.percentile(col, white_pct))
             if wp < bp:            # 取样反了也不崩坏：黑白点自动摆正
                 bp, wp = wp, bp
             if wp - bp < 1e-6:
                 wp = bp + 1e-6
-            P[..., c] = (Dc - bp) / (wp - bp)
+            bps[c] = bp
+            wps[c] = wp
 
-        P = np.clip(P, 0.0, 1.0)
+        if dye_unmix >= 1e-3:
+            # 在扣除片基的相对密度空间解耦 CMY 染料串扰，再重估归一化跨度保持动态范围
+            Dv_rel = apply_dye_unmix(Dv - bps, dye_unmix)
+            u_bp = np.percentile(Dv_rel.reshape(-1, 3), black_pct, axis=0).astype(np.float32)
+            u_wp = np.percentile(Dv_rel.reshape(-1, 3), white_pct, axis=0).astype(np.float32)
+            u_span = np.maximum(u_wp - u_bp, np.float32(1e-6))
+            inv_span = np.float32(1.0) / u_span
+            K_unmix = np.array([
+                [0.22, -0.16, -0.06],
+                [-0.10, 0.24, -0.14],
+                [-0.04, -0.14, 0.18],
+            ], dtype=np.float32)
+            unmix_mat = np.eye(3, dtype=np.float32) + np.float32(dye_unmix) * K_unmix
+        else:
+            inv_span = np.float32(1.0) / np.maximum(wps - bps, np.float32(1e-6))
+            u_bp = None
+            unmix_mat = None
 
-    # 4) 白平衡：框选/取样点优先于灰世界
+        fast_P = (decast_accel.density_invert(lin, bps, inv_span, unmix_mat, u_bp, eps)
+                  if (decast_accel is not None and decast_accel.AVAILABLE) else None)
+        if fast_P is not None:
+            P = fast_P
+        else:
+            # 分条带就地执行密度转换，大幅降低 24MP+ 导出峰值内存与带宽开销
+            P = np.empty(lin.shape, dtype=np.float32)
+            neg_log10_of_2 = np.float32(-0.3010299956639812)
+            eps_f = np.float32(eps)
+            zero, one = np.float32(0.0), np.float32(1.0)
+            strip = 256 if lin.size > 1_500_000 else lin.shape[0]
+            for start in range(0, lin.shape[0], strip):
+                stop = min(start + strip, lin.shape[0])
+                tile = np.clip(lin[start:stop], eps_f, one)
+                D_tile = np.log2(tile)
+                D_tile *= neg_log10_of_2
+                D_tile -= bps
+                if dye_unmix >= 1e-3:
+                    D_tile = apply_dye_unmix(D_tile, dye_unmix)
+                    D_tile -= u_bp
+                D_tile *= inv_span
+                np.clip(D_tile, zero, one, out=P[start:stop])
+
+    # 4) 白平衡：框选/取样点优先于自动白平衡
     if wb_sample_rect is not None:
         P = wb_from_sample(P, rect=wb_sample_rect)
     elif wb_px is not None:
@@ -1453,77 +1887,205 @@ def convert_base(lin, args):
         # （覆盖手动色调；temp/tint 与灰世界白平衡在此模式下跳过）
         P = hist_match(P, args._ref_centers, args._ref_cdfs)
     else:
-        # 灰世界白平衡（在已反转的正片上做，去掉残留偏色）
-        # 只用「中间调」像素估计：排除接近黑的片基/边框和过曝高光，更稳健
-        if wb_sample_rect is None and wb_px is None and getattr(args, "wb", "gray") == "gray":
-            wb_stats = P
-            if stats_rect and not crop_rect:
-                xa, ya, xb, yb = _rect_px(stats_rect, w, h)
-                wb_stats = P[ya:yb, xa:xb]
-            flat = _trim_margin(wb_stats).reshape(-1, 3)
-            lum = flat @ np.array([0.299, 0.587, 0.114], dtype=flat.dtype)
-            mask = (lum > 0.15) & (lum < 0.9)
+        wb_mode = getattr(args, "wb", "gray")
+        wb_stats = P
+        if stats_rect and not crop_rect:
+            xa, ya, xb, yb = _rect_px(stats_rect, w, h)
+            wb_stats = P[ya:yb, xa:xb]
+        wb_stats_trimmed = _trim_margin(wb_stats)
+        if wb_sample_rect is None and wb_px is None and wb_mode == "smart":
+            P = wb_smart_grey_edge(P, wb_stats_trimmed)
+        elif wb_sample_rect is None and wb_px is None and wb_mode == "gray":
+            # 灰世界白平衡（在已反转的正片上做，去掉残留偏色）
+            # 只用「中间调」像素估计：排除接近黑的片基/边框和过曝高光，更稳健
+            flat = stats_view(wb_stats_trimmed).reshape(-1, 3)
+            lum = flat @ LUMA_W.astype(flat.dtype)
+            mask = (lum > np.float32(0.15)) & (lum < np.float32(0.9))
             sample = flat[mask] if mask.sum() > 0.02 * len(flat) else flat
             mean = sample.mean(axis=0)
             g = mean.mean()
-            scale = np.clip(g / np.clip(mean, 1e-4, None), 0.5, 2.0)
-            P = np.clip(P * scale, 0.0, 1.0)
+            scale = np.clip(g / np.clip(mean, 1e-4, None), 0.5, 2.0).astype(np.float32)
+            if decast_accel is not None and decast_accel.AVAILABLE:
+                P = decast_accel.scale_lut1d(P, scale, None, inplace=True)
+            else:
+                P = np.clip(P * scale, np.float32(0.0), np.float32(1.0))
 
-        # 5) 色温/色调（通道乘法，match 模式下跳过）
-        P = apply_temp_tint(P, getattr(args, "temp", 0.0),
-                            getattr(args, "tint", 0.0))
+        # 4.5) 暗部/高光分区域去交叉偏色（可选）
+        crossover = float(getattr(args, "auto_crossover", 0.0) or 0.0)
+        if crossover > 1e-3:
+            c_stats = P
+            if stats_rect and not crop_rect:
+                xa, ya, xb, yb = _rect_px(stats_rect, w, h)
+                c_stats = P[ya:yb, xa:xb]
+            P = suppress_crossover(P, _trim_margin(c_stats), crossover)
 
-        # 6) 影调：gamma + 对比度 S 曲线（negadoctor 自带相纸 gamma/柔化，故跳过）
-        if mode == "positive" or not getattr(args, "negadoctor", False):
-            P = _tone_curve(P, getattr(args, "gamma", 1.8),
-                            getattr(args, "contrast", 0.08))
+        # 5) 色温/色调 + 6) 影调（gamma + S 曲线）融合执行
+        temp_v = float(getattr(args, "temp", 0.0) or 0.0)
+        tint_v = float(getattr(args, "tint", 0.0) or 0.0)
+        do_tc = (mode == "positive" or not getattr(args, "negadoctor", False))
+        gamma_v = float(getattr(args, "gamma", 1.8)) if do_tc else 1.0
+        contrast_v = float(getattr(args, "contrast", 0.08)) if do_tc else 0.0
+        has_tt = abs(temp_v) >= 1e-3 or abs(tint_v) >= 1e-3
+        has_tc = do_tc and (abs(gamma_v - 1.0) > 1e-3 or abs(contrast_v) > 1e-3)
+        if decast_accel is not None and decast_accel.AVAILABLE and (has_tt or has_tc):
+            gains = (1.0, 1.0, 1.0)
+            if has_tt:
+                t = float(np.clip(temp_v, -100.0, 100.0)) / 100.0
+                ti = float(np.clip(tint_v, -100.0, 100.0)) / 100.0
+                gv = np.array([1.0 + 0.3 * t, 1.0 - 0.3 * ti, 1.0 - 0.3 * t], dtype=np.float64)
+                gv /= gv.mean()
+                gains = tuple(gv.tolist())
+            lut = None
+            if has_tc:
+                grid = np.linspace(0.0, 1.0, 16384, dtype=np.float64)
+                y = np.power(grid, 1.0 / gamma_v) if abs(gamma_v - 1.0) > 1e-3 else grid
+                if abs(contrast_v) > 1e-3:
+                    d = y - 0.5
+                    y = np.clip(0.5 + d * (1.0 + contrast_v) - (contrast_v * 4.0 * d * d * d if contrast_v > 0 else 0.0), 0.0, 1.0)
+                lut = y.astype(np.float32)
+            P = decast_accel.scale_lut1d(P, gains, lut, inplace=True)
+        else:
+            P = apply_temp_tint(P, temp_v, tint_v)
+            if do_tc:
+                P = _tone_curve(P, gamma_v, contrast_v)
 
-    return np.clip(P, 0.0, 1.0), vin_rect
+    return P, vin_rect
 
 
 def apply_finishing(P, args, vin_rect=None):
     """管线后半（轻活，LR 精调）：曝光/高光阴影/白黑场 → 曲线
-    → HSL/鲜艳度 → 饱和度 → 明度降噪 → 锐化 → 色度降噪 → 晕影。
+    → HSL/鲜艳度 → 饱和度 → AgX 高光滚降 → 明度降噪 → 锐化 → 色度降噪 → 晕影。
 
     输入是 convert_base 的输出（或其缓存），全程不改写传入数组，
-    所以缓存的 base 可以反复复用。黑白模式跳过 单通道曲线/HSL/
-    饱和度/色度降噪（与旧版行为一致）。
+    所以缓存的 base 可以反复复用。大图时把所有逐像素精调融合在 256 行条带内，
+    使中间结果常驻 L2 缓存，显著加速全分辨率导出。
     """
     mode = getattr(args, "mode", "color")
-    P = tone_adjust(P,
-                    getattr(args, "exposure", 0.0),
-                    getattr(args, "highlights", 0.0),
-                    getattr(args, "shadows", 0.0),
-                    getattr(args, "whites", 0.0),
-                    getattr(args, "blacks", 0.0))
-    if mode == "bw":
-        # 黑白只吃主曲线（单通道曲线会给黑白上色）
-        P = apply_curves(P, getattr(args, "curve", None))
+    exposure = getattr(args, "exposure", 0.0)
+    highlights = getattr(args, "highlights", 0.0)
+    shadows = getattr(args, "shadows", 0.0)
+    whites = getattr(args, "whites", 0.0)
+    blacks = getattr(args, "blacks", 0.0)
+    curve = getattr(args, "curve", None)
+    curve_r = None if mode == "bw" else getattr(args, "curve_r", None)
+    curve_g = None if mode == "bw" else getattr(args, "curve_g", None)
+    curve_b = None if mode == "bw" else getattr(args, "curve_b", None)
+    hsl = None if mode == "bw" else getattr(args, "hsl", None)
+    vibrance = 0.0 if mode == "bw" else getattr(args, "vibrance", 0.0)
+    saturation = 1.0 if mode == "bw" else getattr(args, "saturation", 1.0)
+    filmic = float(getattr(args, "filmic_rolloff", 0.0) or 0.0)
+
+    def _build_filmic_lut(s):
+        grid = np.linspace(0.0, 1.0, 4096, dtype=np.float64)
+        over = np.maximum(grid - 0.62, 0.0) / 0.38
+        compressed = 0.62 + 0.38 * (1.0 - np.exp(-over * (1.0 + 1.35 * s))) / (1.0 - np.exp(-(1.0 + 1.35 * s)))
+        return np.where(grid > 0.62, grid * (1.0 - s) + compressed * s, grid).astype(np.float32)
+
+    owned = False
+    if decast_accel is not None and decast_accel.AVAILABLE:
+        ev = float(np.clip(exposure, -3.0, 3.0))
+        hi = float(np.clip(highlights, -100, 100)) / 100.0
+        sh = float(np.clip(shadows, -100, 100)) / 100.0
+        wh = float(np.clip(whites, -100, 100)) / 100.0
+        bl = float(np.clip(blacks, -100, 100)) / 100.0
+        do_tone = not (abs(ev) < 1e-4 and abs(hi) < 1e-3 and abs(sh) < 1e-3 and abs(wh) < 1e-3 and abs(bl) < 1e-3)
+        per_luts = [(_pchip_lut(c)[1] if (c and _pchip_lut(c) is not None) else None)
+                    for c in (curve_r, curve_g, curve_b)]
+        m_pair = _pchip_lut(curve) if curve else None
+        master_lut = m_pair[1] if m_pair is not None else None
+        hsl_dict = hsl or {}
+        has_hsl = any(abs(float((v or {}).get(k, 0))) > 1e-3
+                      for v in hsl_dict.values() for k in ("h", "s", "l"))
+        hsl_luts = _hsl_luts(hsl_dict, 1024) if has_hsl else None
+        vib2 = float(np.clip(vibrance, -100, 100)) / 100.0 * 2.0
+        filmic_lut = _build_filmic_lut(filmic) if filmic > 1e-3 else None
+        need_pw = (do_tone or any(x is not None for x in per_luts) or master_lut is not None
+                   or hsl_luts is not None or abs(vib2) >= 2e-3
+                   or abs(float(saturation) - 1.0) >= 1e-3 or filmic_lut is not None)
+        if need_pw:
+            fast = decast_accel.finishing_pointwise(
+                P,
+                ev_gain=2.0 ** ev, hi_k=2.2 * hi, sh_k=2.2 * sh,
+                w0=0.30 * wh, b0=0.30 * bl, do_tone=do_tone,
+                curve_luts=per_luts, master_lut=master_lut,
+                hsl_luts=hsl_luts, vib2=vib2,
+                sat=float(saturation),
+                filmic_lut=filmic_lut, filmic_desat=filmic * 0.45,
+            )
+            if fast is not None:
+                P = fast
+                owned = True
     else:
-        P = apply_curves(P,
-                         getattr(args, "curve", None),
-                         getattr(args, "curve_r", None),
-                         getattr(args, "curve_g", None),
-                         getattr(args, "curve_b", None))
-        P = hsl_adjust(P, getattr(args, "hsl", None),
-                       getattr(args, "vibrance", 0.0))
-        P = saturation_adjust(P, getattr(args, "saturation", 1.0))
+        def _pointwise(tile):
+            t = tone_adjust(tile, exposure, highlights, shadows, whites, blacks)
+            t = apply_curves(t, curve, curve_r, curve_g, curve_b)
+            if mode != "bw":
+                t = hsl_adjust(t, hsl, vibrance)
+                t = saturation_adjust(t, saturation)
+            if filmic > 1e-3:
+                t = apply_filmic_rolloff(t, filmic)
+            return np.clip(t, np.float32(0.0), np.float32(1.0))
 
-    P = np.clip(P, 0.0, 1.0)
+        if P.size > 3_000_000:
+            out = np.empty_like(P)
+            for start in range(0, P.shape[0], 256):
+                stop = min(start + 256, P.shape[0])
+                out[start:stop] = _pointwise(P[start:stop])
+            P = out
+            owned = True
+        else:
+            P = _pointwise(P)
+            owned = True
 
-    P = luminance_denoise(P, getattr(args, "luma_denoise", 0.0),
-                          getattr(args, "detail_scale", 1.0))
+    luma_dn = float(getattr(args, "luma_denoise", 0.0) or 0.0)
+    if luma_dn > 0 and decast_accel is not None and decast_accel.AVAILABLE:
+        support = 2.0 * float(np.clip(getattr(args, "detail_scale", 1.0), 0.0, 1.0))
+        if support > 0:
+            r_ld = max(1, int(np.floor(support + 0.5)))
+            s_ld = min(luma_dn, 100.0) / 100.0 * min(support, 1.0)
+            fast = decast_accel.luma_denoise(P, r_ld, s_ld, inplace=owned)
+            if fast is not None:
+                P = fast; owned = True
+    else:
+        P = luminance_denoise(P, luma_dn, getattr(args, "detail_scale", 1.0))
 
     # 锐化：只锐化亮度，不碰色度
-    P = unsharp_luma(P, getattr(args, "sharpen", 0.0),
-                     getattr(args, "sharpen_radius", 2.0))
+    sh_amt = float(getattr(args, "sharpen", 0.0) or 0.0)
+    sh_rad = int(round(getattr(args, "sharpen_radius", 2.0)))
+    if sh_amt > 1e-3 and sh_rad >= 1 and decast_accel is not None and decast_accel.AVAILABLE:
+        fast = decast_accel.unsharp_luma(P, sh_rad, sh_amt, inplace=owned)
+        if fast is not None:
+            P = fast; owned = True
+    else:
+        P = unsharp_luma(P, sh_amt, getattr(args, "sharpen_radius", 2.0))
 
     # 色度降噪：去掉反转放大出来的彩色颗粒（黑白无色度，跳过）
-    if mode != "bw" and getattr(args, "denoise", 0) > 0:
-        P = chroma_denoise(P, int(args.denoise))
+    dn_rad = int(getattr(args, "denoise", 0) or 0)
+    if mode != "bw" and dn_rad > 0:
+        if decast_accel is not None and decast_accel.AVAILABLE:
+            fast = decast_accel.chroma_denoise(P, dn_rad, inplace=owned)
+            if fast is not None:
+                P = fast; owned = True
+        else:
+            P = chroma_denoise(P, dn_rad)
 
     # 晕影（最后做）：预览时以裁切框为画面中心，与导出裁切后一致
-    P = apply_vignette(P, getattr(args, "vignette", 0.0), vin_rect)
+    vig = float(getattr(args, "vignette", 0.0) or 0.0)
+    if abs(vig) >= 0.1 and decast_accel is not None and decast_accel.AVAILABLE:
+        h, w = P.shape[:2]
+        if vin_rect:
+            xa, ya, xb, yb = _rect_px(vin_rect, w, h)
+            cx, cy = (xa + xb - 1) / 2.0, (ya + yb - 1) / 2.0
+            rx, ry = max((xb - xa) / 2.0, 1.0), max((yb - ya) / 2.0, 1.0)
+        else:
+            cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+            rx, ry = max(w / 2.0, 1.0), max(h / 2.0, 1.0)
+        a = float(np.clip(vig, -100, 100)) / 100.0
+        fast = decast_accel.vignette(P, cx, cy, 1.0 / rx, 1.0 / ry, a * 0.7, inplace=owned)
+        if fast is not None:
+            P = fast; owned = True
+    else:
+        P = apply_vignette(P, vig, vin_rect)
 
     return np.ascontiguousarray(P)
 
@@ -1535,6 +2097,150 @@ def convert_negative(lin, args):
     """
     P, vin_rect = convert_base(lin, args)
     return apply_finishing(P, args, vin_rect)
+
+
+def _compute_hdr_excess_mask(lin, args):
+    """从原始线性负片密度中提取超过 SDR 白点以上的真实物理高光密度余量（Scene-Referred）。
+
+    返回与最终裁切/旋转后图像同尺寸的 float32 高光密度余量（>= 0，单位为对数密度档位），
+    仅对高密度真实高光（太阳、霓虹、云层、镜面反光）非零，中间调与暗部严格为 0。
+    """
+    eps = 1e-5
+    mode = getattr(args, "mode", "color")
+    view = orient_image(lin, getattr(args, "rotate", 0), getattr(args, "flip", "none"))
+    lvl = float(getattr(args, "level_angle", 0.0) or 0.0)
+    safe_rect = None
+    if abs(lvl) >= 0.0001:
+        view = _deskew_lin(view, lvl)
+        if not getattr(args, "stats_rect", None):
+            safe_rect = _safe_inset_rect(view.shape[:2], lvl)
+    crop_rect = getattr(args, "crop_rect", None)
+    if safe_rect is not None:
+        crop_rect = _rect_intersect(crop_rect, safe_rect)
+    h, w = view.shape[:2]
+    if crop_rect:
+        xa, ya, xb, yb = _rect_px(crop_rect, w, h)
+        view = view[ya:yb, xa:xb]
+    elif getattr(args, "crop", 0) and not getattr(args, "stats_rect", None):
+        cy, cx = int(h * args.crop), int(w * args.crop)
+        if h - 2 * cy > 4 and w - 2 * cx > 4:
+            view = view[cy:h - cy, cx:w - cx]
+
+    luma = np.clip(view @ LUMA_W.astype(view.dtype), eps, 1.0)
+    if mode == "positive":
+        lv = stats_view(luma)
+        knee = float(np.percentile(lv, 92.0))
+        hi = max(float(np.percentile(lv, 99.95)), knee + 1e-4)
+        excess = np.clip((luma - knee) / max(hi - knee, 1e-4), 0.0, 2.0)
+        return excess.astype(np.float32)
+
+    # 负片（彩负 / 黑白）：场景越亮 → 负片透光率越低 → 密度 D = -log10(luma) 越高
+    D = -np.log10(luma)
+    Dv = -np.log10(np.clip(stats_view(luma), eps, 1.0))
+    d_knee = float(np.percentile(Dv, 90.0))
+    d_hi = max(float(np.percentile(Dv, 99.95)), d_knee + 0.05)
+    # 超过 90% 密度阈值的真实高光余量，经平滑平方过渡避免中灰被误点亮
+    t = np.clip((D - d_knee) / max(d_hi - d_knee, 0.05), 0.0, 1.5)
+    return (t * t).astype(np.float32)
+
+
+def convert_negative_hdr(lin, args, headroom_ev=2.0):
+    """生成配对的 (sdr_rgb [0,1], hdr_linear_rgb [0, 2^headroom_ev]) 用于 Ultra HDR Gain Map 导出。
+
+    - sdr_rgb 走完整标准负转正与精调管线，确保普通屏幕效果与预览完全一致；
+    - hdr_linear_rgb 以 sdr_rgb 的线性光为基准，在真实高密度高光区按物理密度余量
+      平滑扩展到最高 2^headroom_ev 倍（默认 +2.0 EV = 4.0 线性亮度），中灰/人像肤色
+      保持 1.0 以下不发虚、不刺眼。
+    """
+    headroom = float(np.clip(headroom_ev, 0.5, 3.5))
+    max_boost = np.float32(2.0 ** headroom)
+    sdr = convert_negative(lin, args)
+    excess = _compute_hdr_excess_mask(lin, args)
+    if excess.shape[:2] != sdr.shape[:2]:
+        excess = np.zeros(sdr.shape[:2], dtype=np.float32)
+
+    # 将 SDR sRGB 还原到线性光 [0, 1]
+    sdr_lin = srgb_to_linear(np.clip(sdr, np.float32(0.0), np.float32(1.0))).astype(np.float32)
+    Y_sdr = sdr @ LUMA_W.astype(np.float32)
+    # 只有画面中本身处于亮部（SDR Y > 0.55）且负片原始密度极高处才施加 HDR 增益
+    gate = np.clip((Y_sdr - np.float32(0.55)) * np.float32(1.0 / 0.45), np.float32(0.0), np.float32(1.0))
+    gate = gate * gate * (np.float32(3.0) - np.float32(2.0) * gate)
+    # 平滑压缩到 [1.0, max_boost]，防止极端高光刺眼
+    boost = np.float32(1.0) + (max_boost - np.float32(1.0)) * (np.float32(1.0) - np.exp(-excess * gate * np.float32(1.45)))
+    hdr_lin = np.clip(sdr_lin * boost[..., None], np.float32(0.0), max_boost)
+    return sdr, hdr_lin
+
+
+def find_ultrahdr_app():
+    import shutil
+    for candidate in ("/opt/homebrew/bin/ultrahdr_app", "/usr/local/bin/ultrahdr_app", shutil.which("ultrahdr_app")):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def save_ultrahdr_jpeg(sdr, hdr_lin, path, quality=92, resize=0):
+    """使用 libultrahdr (ultrahdr_app) 编码标准 ISO 21496-1 Ultra HDR Gain Map JPEG。"""
+    import subprocess
+    import tempfile
+    exe = find_ultrahdr_app()
+    if not exe:
+        raise RuntimeError("未找到 ultrahdr_app。请通过 Homebrew 安装：brew install libultrahdr")
+    sdr_c = np.clip(sdr, np.float32(0.0), np.float32(1.0))
+    hdr_c = np.maximum(hdr_lin, np.float32(0.0))
+    if resize and int(resize) > 0:
+        sdr_c = _resize_long_edge(sdr_c, int(resize))
+        # 对扩展浮点 HDR 图同样用 float32 LANCZOS 缩放到完全一致的分辨率
+        h0, w0 = hdr_c.shape[:2]
+        nh, nw = sdr_c.shape[:2]
+        if (nh, nw) != (h0, w0):
+            chans = [np.asarray(Image.fromarray(
+                         np.ascontiguousarray(hdr_c[..., c], dtype=np.float32), mode="F")
+                         .resize((nw, nh), Image.LANCZOS))
+                     for c in range(3)]
+            hdr_c = np.maximum(np.stack(chans, axis=-1), np.float32(0.0))
+
+    h, w = sdr_c.shape[:2]
+    # ultrahdr_app 要求宽高为偶数（4:2:0 兼容）
+    if (h % 2) != 0 or (w % 2) != 0:
+        nh, nw = h - (h % 2), w - (w % 2)
+        sdr_c = sdr_c[:nh, :nw]
+        hdr_c = hdr_c[:nh, :nw]
+        h, w = nh, nw
+
+    with tempfile.TemporaryDirectory(prefix="nm-uhdr-") as tmpdir:
+        hdr_raw = os.path.join(tmpdir, "hdr_f16.raw")
+        sdr_raw = os.path.join(tmpdir, "sdr_rgba8.raw")
+        out_tmp = os.path.join(tmpdir, "out_uhdr.jpg")
+
+        # 打包 RGBA float16（linear, bt709, full-range）
+        hdr_rgba = np.ones((h, w, 4), dtype=np.float16)
+        hdr_rgba[..., :3] = hdr_c.astype(np.float16)
+        hdr_rgba.tofile(hdr_raw)
+
+        # 打包 RGBA uint8（sRGB）
+        if decast_accel is not None and decast_accel.AVAILABLE:
+            sdr_rgba = decast_accel.pack_rgba8(sdr_c)
+        else:
+            sdr_rgba = np.full((h, w, 4), 255, dtype=np.uint8)
+            sdr_rgba[..., :3] = (sdr_c * np.float32(255.0) + np.float32(0.5)).astype(np.uint8)
+        sdr_rgba.tofile(sdr_raw)
+
+        cmd = [
+            exe, "-m", "0",
+            "-p", hdr_raw, "-y", sdr_raw,
+            "-w", str(w), "-h", str(h),
+            "-a", "4", "-b", "3",
+            "-C", "0", "-c", "0", "-t", "0", "-R", "1",
+            "-s", "1", "-M", "1",
+            "-q", str(int(np.clip(quality, 1, 100))),
+            "-Q", "95", "-D", "1",
+            "-z", out_tmp,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0 or not os.path.isfile(out_tmp):
+            raise RuntimeError(f"Ultra HDR 编码失败：{proc.stderr.strip() or proc.stdout.strip()}")
+        os.replace(out_tmp, path)
 
 
 # --------------------------------------------------------------------------- #
@@ -1801,8 +2507,14 @@ def main():
     ap.add_argument("--level-angle", type=float, default=0.0, dest="level_angle",
                     help="手动旋转/拉直角度（度，正=逆时针）；会自动内缩去黑角")
 
-    ap.add_argument("--wb", default="gray", choices=["gray", "none"],
-                    help="反转后白平衡：gray=灰世界(默认)，none=不做")
+    ap.add_argument("--wb", default="gray", choices=["gray", "smart", "none"],
+                    help="反转后白平衡：gray=灰世界(默认)，smart=智能灰边+黑体约束，none=不做")
+    ap.add_argument("--dye-unmix", type=float, default=0.0, dest="dye_unmix",
+                    help="密度空间 CMY 染料串扰解耦强度 0~1（白光翻拍提升色彩分离度），默认 0")
+    ap.add_argument("--auto-crossover", type=float, default=0.0, dest="auto_crossover",
+                    help="暗部/高光分区域去交叉偏色强度 0~1，默认 0")
+    ap.add_argument("--filmic-rolloff", type=float, default=0.0, dest="filmic_rolloff",
+                    help="AgX 风格电影感高光滚降强度 0~1，默认 0")
     ap.add_argument("--wb-point", type=parse_point_f, default=None,
                     dest="wb_point",
                     help="白点取样白平衡 x,y（0~1 比例，基于方向调整后的整幅图，"

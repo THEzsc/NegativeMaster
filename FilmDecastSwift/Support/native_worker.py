@@ -175,18 +175,61 @@ def restore_reference(params):
         raise ValueError('此照片启用了参照匹配，请先选择原来的参照成片。')
 
 
+def _render_direct_rgba(params, raw_out):
+    """Fast zero-JPEG, zero-Base64 preview path for the native SwiftUI workbench."""
+    import decast_accel
+    p = dict(params)
+    cr = p.get('crop_rect')
+    if p.get('denoise'):
+        p['denoise'] = max(0.0, round(float(p['denoise']) * gui.CACHE['scale']))
+    if p.get('sharpen_radius'):
+        p['sharpen_radius'] = max(1.0, float(p['sharpen_radius']) * gui.CACHE['scale'])
+    opts = gui.make_opts(p)
+    opts.detail_scale = gui.CACHE['scale']
+    opts.crop = 0.0
+    opts.crop_rect = None
+    opts.stats_rect = cr
+    bkey = gui._base_cache_key(p, cr)
+    if gui.CACHE.get('base') is not None and gui.CACHE.get('base_key') == bkey:
+        Pb, vrect = gui.CACHE['base'], gui.CACHE['base_vrect']
+    else:
+        Pb, vrect = decast.convert_base(gui.CACHE['prev'], opts)
+        gui.CACHE.update(base=Pb, base_key=bkey, base_vrect=vrect)
+    P = decast.apply_finishing(Pb, opts, vrect)
+    step = max(1, int(np.ceil(max(P.shape[:2]) / 500)))
+    lastP = P[::step, ::step]
+    gui.CACHE['lastP'] = lastP.copy()
+    hist = {'ok': True}
+    for i, k in enumerate('rgb'):
+        h_arr, _ = np.histogram(lastP[..., i].ravel(), bins=gui.HIST_BINS, range=(0.0, 1.0))
+        m = float(h_arr.max())
+        hist[k] = [round(float(v) / m, 4) if m > 0 else 0.0 for v in h_arr]
+    rgba = decast_accel.pack_rgba8(P)
+    h, w = rgba.shape[:2]
+    target = Path(raw_out)
+    tmp = target.with_suffix('.tmp')
+    with tmp.open('wb') as stream:
+        stream.write(memoryview(rgba))
+    os.replace(tmp, target)
+    return dict(ok=True, rawOut=str(target), width=int(w), height=int(h),
+                histogram=hist, fullWidth=int(_full_shape[1]), fullHeight=int(_full_shape[0]))
+
+
 def handle(message):
     global _decode_params, _preview_mode, _preview_side
     action = message.get('action','api')
     body = message.get('body',{})
-    _preview_mode = action in ('render', 'negative', 'autocrop', 'wbtemp', 'analyze_gamma')
+    _preview_mode = action in ('render', 'negative', 'autocrop', 'wbtemp', 'analyze_gamma', 'sample_roll_frame')
     _preview_side = 720 if body.get('interactive') and action == 'render' else 1500
     if action == 'bootstrap':
         from native_sync import catalog
         from native_film import fresh_params
+        import camera_tether
         return dict(ok=True, defaults=fresh_params(gui.DEFAULTS), fields=parser.fields,
                     syncGroups=catalog(),
                     rawExtensions=sorted(ext.lstrip(".") for ext in decast.RAW_EXTS),
+                    ultrahdrAvailable=bool(decast.find_ultrahdr_app()),
+                    gphoto2Available=bool(camera_tether.find_gphoto2()),
                     sheetDefaults=json.loads((Path(__file__).parent/'sheet-defaults.json').read_text()),
                     presets=decast.list_presets(), stocks=request('/api/sheet/catalog',method='GET')['stocks'])
     if action == 'adjustments':
@@ -243,11 +286,37 @@ def handle(message):
             opts['base_rect'] = [v * gui.CACHE['scale'] for v in opts['base_rect']]
         report = conversion_advisor.analyze_frame(gui.CACHE['prev'], opts, respect_finishing=True)
         return dict(ok=True, report=report)
+    if action == 'sample_roll_frame':
+        import conversion_advisor
+        p = body.get('params') or {}
+        _decode_params = p
+        gui.load_full(body['path'], p.get('raw_denoise', False))
+        opts = dict(vars(gui.make_opts(p)))
+        return conversion_advisor.sample_roll_frame(gui.CACHE['prev'], opts)
+    if action == 'calibrate_roll_base':
+        import conversion_advisor
+        return conversion_advisor.calibrate_roll_base(body.get('samples') or [])
+    if action == 'prefetch':
+        paths = body.get('paths') or []
+        p = body.get('params') or {}
+        opts = argparse.Namespace(**dict(gui.DEFAULTS, **p))
+        warmed = 0
+        for path in paths[:3]:
+            try:
+                if os.path.isfile(path):
+                    _preview_cache.load(path, opts)
+                    warmed += 1
+            except Exception:
+                pass
+        return dict(ok=True, warmed=warmed)
     if action == 'render':
         p = body['params']
         _decode_params = p
         restore_reference(p)
         gui.load_full(body['path'],p.get('raw_denoise',False))
+        raw_out = body.get('raw_out')
+        if raw_out:
+            return _render_direct_rgba(p, raw_out)
         result = request('/api/render',p)
         result['histogram'] = request('/api/hist',method='GET')
         result['fullWidth'] = int(_full_shape[1])
@@ -289,6 +358,36 @@ def handle(message):
         from archive_index import write_export_log
         log = write_export_log(body['items'], body['directory'], gui.settings_file)
         return dict(ok=True, log=str(log))
+    if action == 'camera_detect':
+        import camera_tether
+        return camera_tether.detect_cameras(release_lock=bool(body.get('release_lock', True)))
+    if action == 'camera_status':
+        import camera_tether
+        return camera_tether.get_camera_status(port=body.get('port'))
+    if action == 'camera_capture_bracket':
+        import camera_tether
+        return camera_tether.capture_dual_bracket(
+            output_dir=body['output_dir'],
+            prefix=str(body.get('prefix') or 'Scan'),
+            base_shutter=body.get('base_shutter') or None,
+            delta_ev=float(body.get('delta_ev', 3.0)),
+            settle_sec=float(body.get('settle_sec', 0.35)),
+            auto_merge=bool(body.get('auto_merge', True)),
+            align=bool(body.get('align', True)),
+            port=body.get('port') or None,
+        )
+    if action == 'merge_dual_exposure':
+        import hdr_merge
+        return hdr_merge.merge_dual_exposure_files(
+            body['path_a'],
+            body['path_b'],
+            body['out'],
+            align=bool(body.get('align', True)),
+            raw_denoise=bool(body.get('raw_denoise', False)),
+            no_camera_wb=bool(body.get('no_camera_wb', False)),
+            no_autorotate=bool(body.get('no_autorotate', False)),
+            input_gamma=str(body.get('input_gamma', 'srgb')),
+        )
     if action == 'export':
         p = body['params']
         restore_reference(p)
@@ -298,12 +397,17 @@ def handle(message):
         opts = gui.make_opts(p)
         image,_ = decast.load_image(body['path'],opts)
         opts.stats_rect = None
-        result = decast.convert_negative(image,opts)
+        is_hdr = bool(body.get('hdr', False))
         # A failed encoder must not leave a partial image or overwrite another export.
         fd, temp_path = tempfile.mkstemp(prefix='.nm-export-', suffix=out.suffix, dir=out.parent)
         os.close(fd)
         try:
-            decast.save_image(result,temp_path,int(body.get('bits',16)),quality=int(body.get('quality',92)),resize=int(body.get('resize',0)))
+            if is_hdr:
+                sdr, hdr_lin = decast.convert_negative_hdr(image, opts, headroom_ev=float(body.get('hdr_headroom', 2.0)))
+                decast.save_ultrahdr_jpeg(sdr, hdr_lin, temp_path, quality=int(body.get('quality', 92)), resize=int(body.get('resize', 0)))
+            else:
+                result = decast.convert_negative(image,opts)
+                decast.save_image(result,temp_path,int(body.get('bits',16)),quality=int(body.get('quality',92)),resize=int(body.get('resize',0)))
             if out.suffix.lower() in ('.jpg','.jpeg'):
                 decast.copy_exif_best_effort(body['path'],temp_path)
             if body.get('overwrite', True):
@@ -312,7 +416,7 @@ def handle(message):
                 os.link(temp_path, out)  # Atomic no-clobber publish, even if the name was taken during encoding.
         finally:
             Path(temp_path).unlink(missing_ok=True)
-        return dict(ok=True,out=str(out))
+        return dict(ok=True,out=str(out),hdr=is_hdr)
     if action == 'api':
         path = message['path']
         if not path.startswith('/api/'):
