@@ -365,6 +365,24 @@ class HDRAndTetherTests(unittest.TestCase):
         self.assertAlmostEqual(low_st["measured_ev"], np.log2(6.0), delta=0.15)
         self.assertTrue(np.isfinite(low_merged).all())
 
+        # 3) Micro-vibration sub-pixel alignment (e.g. 4px vertical + 3px horizontal shutter slap)
+        rng_s = np.random.default_rng(99)
+        h_s, w_s = 256, 256
+        yy, xx = np.mgrid[0:h_s, 0:w_s].astype(np.float32)
+        # Sharp high-contrast bright hand/circle + rich non-periodic midtone texture (unsaturated in +3 EV)
+        circle = (((xx - 128) ** 2 + (yy - 128) ** 2) < 42 ** 2).astype(np.float32)
+        tex = rng_s.uniform(0.02, 0.09, (h_s // 4, w_s // 4)).astype(np.float32)
+        tex = np.repeat(np.repeat(tex, 4, axis=0), 4, axis=1)
+        sharp = np.clip(tex * (1.0 - circle) + 0.55 * circle, 0.015, 0.70)
+        sharp_rgb = np.repeat(sharp[..., None], 3, axis=-1).astype(np.float32)
+        over_shifted = np.clip(hdr_merge._shift_image(sharp_rgb * 8.0, 4, 3), 1e-5, 1.0)
+        al_merged, al_st = hdr_merge.fuse_linear_stack([sharp_rgb, over_shifted], align=True)
+        dy_m, dx_m = al_st["align_shifts"][1]
+        self.assertAlmostEqual(dy_m, -4.0, delta=0.4)
+        self.assertAlmostEqual(dx_m, -3.0, delta=0.4)
+        interior_err = float(np.mean(np.abs(al_merged[20:-20, 20:-20] - sharp_rgb[20:-20, 20:-20])))
+        self.assertLess(interior_err, 0.012)
+
 
 if __name__ == "__main__":
     unittest.main()
