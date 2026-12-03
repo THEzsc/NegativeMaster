@@ -383,6 +383,29 @@ class HDRAndTetherTests(unittest.TestCase):
         interior_err = float(np.mean(np.abs(al_merged[20:-20, 20:-20] - sharp_rgb[20:-20, 20:-20])))
         self.assertLess(interior_err, 0.012)
 
+        # 4) 6-DOF affine copy-stand flex (translation + micro-rotation across corners!)
+        h_a, w_a = 480, 640
+        rng_a = np.random.default_rng(123)
+        tex_a = rng_a.uniform(0.02, 0.10, (h_a // 4, w_a // 4)).astype(np.float32)
+        tex_a = np.repeat(np.repeat(tex_a, 4, axis=0), 4, axis=1)
+        yy_a, xx_a = np.mgrid[0:h_a, 0:w_a].astype(np.float32)
+        bright_a = (((xx_a - 320) ** 2 + (yy_a - 240) ** 2) < 70 ** 2).astype(np.float32)
+        ref_a = np.repeat(np.clip(tex_a * (1.0 - bright_a) + 0.55 * bright_a, 0.015, 0.70)[..., None], 3, axis=-1).astype(np.float32)
+        # Apply synthetic forward warp: ~3px shift + 0.25 deg tilt (~2.5px corner difference!)
+        theta = np.radians(0.25)
+        cos_t, sin_t = float(np.cos(theta)), float(np.sin(theta))
+        cx_a, cy_a = w_a * 0.5, h_a * 0.5
+        # Inverse coeffs to generate distorted overexposed frame
+        inv_coeffs = (
+            cos_t, -sin_t, cx_a - cos_t * cx_a + sin_t * cy_a - 3.2,
+            sin_t, cos_t, cy_a - sin_t * cx_a - cos_t * cy_a - 2.4,
+        )
+        over_aff = np.clip(hdr_merge._warp_affine_subpixel(ref_a * 8.0, inv_coeffs), 1e-5, 1.0)
+        aff_merged, aff_st = hdr_merge.fuse_linear_stack([ref_a, over_aff], align=True)
+        self.assertEqual(aff_st["align_models"][1], "affine")
+        aff_err = float(np.mean(np.abs(aff_merged[30:-30, 30:-30] - ref_a[30:-30, 30:-30])))
+        self.assertLess(aff_err, 0.010)
+
 
 if __name__ == "__main__":
     unittest.main()

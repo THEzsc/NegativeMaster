@@ -116,102 +116,236 @@ def _verify_shift_improves_l1(base_lin, over_lin, dy, dx):
     return 0.0, 0.0
 
 
-def _estimate_shift(base_lin, over_lin, max_shift=8):
-    """Coarse-to-fine sub-pixel (dy, dx) micro-shift estimator (0.1px accuracy on 42MP+ RAWs).
+def _pyramid_tile_shift(b_tile, o_tile, max_coarse_px=24):
+    """3-level coarse-to-fine pyramid (4x -> 2x -> 1x) normalized L1 shift on one tile + parabolic sub-pixel fit."""
+    b4 = b_tile[::4, ::4]
+    o4 = o_tile[::4, ::4]
+    m_k = (b4 > 0.002) & (b4 < 0.80) & (o4 > 0.002) & (o4 < 0.84)
+    if int(m_k.sum()) < 48:
+        return None
+    k = float(np.median(o4[m_k] / np.maximum(b4[m_k], np.float32(1e-5))))
+    if not np.isfinite(k) or k <= 0.0:
+        return None
+    inv_k = np.float32(1.0 / k)
 
-    Stage 1: coarse FFT on ~768px view (catches large film-holder shifts up to ~80px).
-    Stage 2: full-resolution (step=1) independently-masked log-gradient FFT phase correlation
-             on a 1024x1024 interior patch (resolves 1-10px shutter vibrations without zero-bias).
-    Stage 3: direct ±2px normalized L1 refinement + parabolic sub-pixel peak fit.
-    Stage 4: strict L1 residual verification vs (0,0) so noisy dark scenes never apply false shifts.
+    def _search_level(bl, ol, init_dy, init_dx, radius):
+        lh, lw = bl.shape
+        pad = max(abs(init_dy), abs(init_dx)) + radius + 1
+        if lh <= 2 * pad + 10 or lw <= 2 * pad + 10:
+            return init_dy, init_dx, np.inf, np.inf, None
+        bi = bl[pad : lh - pad, pad : lw - pad]
+        mb = (bi > 0.002) & (bi < 0.82)
+        if int(mb.sum()) < 48:
+            return init_dy, init_dx, np.inf, np.inf, None
+        grid = np.full((2 * radius + 1, 2 * radius + 1), np.inf, dtype=np.float64)
+        for ddy in range(-radius, radius + 1):
+            for ddx in range(-radius, radius + 1):
+                ty = init_dy + ddy
+                tx = init_dx + ddx
+                os_ = ol[pad - ty : lh - pad - ty, pad - tx : lw - pad - tx]
+                mk = mb & (os_ > 0.002) & (os_ < 0.85)
+                if int(mk.sum()) >= 48:
+                    grid[ddy + radius, ddx + radius] = float(np.mean(np.abs(os_[mk] * inv_k - bi[mk])))
+        if not np.isfinite(grid).any():
+            return init_dy, init_dx, np.inf, np.inf, None
+        by, bx = np.unravel_index(int(np.argmin(grid)), grid.shape)
+        o0 = ol[pad : lh - pad, pad : lw - pad]
+        m0 = mb & (o0 > 0.002) & (o0 < 0.85)
+        e0 = float(np.mean(np.abs(o0[m0] * inv_k - bi[m0]))) if int(m0.sum()) >= 48 else np.inf
+        return init_dy + (by - radius), init_dx + (bx - radius), float(grid[by, bx]), e0, grid
+
+    # If tile is small (e.g. unit test <= 256px), skip 4x level and start at 2x -> 1x
+    th, tw = b_tile.shape
+    if min(th, tw) >= 240:
+        r4 = max(2, int(np.ceil(max_coarse_px / 4)))
+        dy4, dx4, e4, _, _ = _search_level(b4, o4, 0, 0, r4)
+        if not np.isfinite(e4):
+            return None
+        init2_y, init2_x, r2 = dy4 * 2, dx4 * 2, 2
+    else:
+        init2_y, init2_x, r2 = 0, 0, max(2, min(6, min(th, tw) // 16))
+
+    dy2, dx2, e2, _, _ = _search_level(b_tile[::2, ::2], o_tile[::2, ::2], init2_y, init2_x, r2)
+    if not np.isfinite(e2):
+        return None
+    dy1, dx1, e1, e1_0, grid1 = _search_level(b_tile, o_tile, dy2 * 2, dx2 * 2, 2)
+    if not np.isfinite(e1) or grid1 is None:
+        return None
+
+    by = dy1 - dy2 * 2 + 2
+    bx = dx1 - dx2 * 2 + 2
+    sub_dy = float(dy1)
+    sub_dx = float(dx1)
+    if 0 < by < 4 and np.isfinite(grid1[by - 1, bx]) and np.isfinite(grid1[by + 1, bx]):
+        d = grid1[by - 1, bx] - 2.0 * grid1[by, bx] + grid1[by + 1, bx]
+        if d > 1e-9:
+            sub_dy += float(np.clip(0.5 * (grid1[by - 1, bx] - grid1[by + 1, bx]) / d, -0.5, 0.5))
+    if 0 < bx < 4 and np.isfinite(grid1[by, bx - 1]) and np.isfinite(grid1[by, bx + 1]):
+        d = grid1[by, bx - 1] - 2.0 * grid1[by, bx] + grid1[by, bx + 1]
+        if d > 1e-9:
+            sub_dx += float(np.clip(0.5 * (grid1[by, bx - 1] - grid1[by, bx + 1]) / d, -0.5, 0.5))
+    return dict(dy=round(sub_dy, 3), dx=round(sub_dx, 3), e0=e1_0, e1=e1)
+
+
+def _estimate_alignment(base_lin, over_lin, max_shift=8):
+    """5-tile 3-level pyramid sub-pixel alignment with robust 6-DOF affine (translation + micro-rotation + micro-scale).
+
+    Returns dict with:
+      - dy, dx: center shift (for logging & pure-translation path)
+      - affine: None or 6-tuple (a, b, c, d, e, f) for PIL.Image.Transform.AFFINE
+        mapping dst(x, y) -> src(a*x + b*y + c, d*x + e*y + f)
+      - model: 'none' | 'translation' | 'affine'
+      - tiles_used: int
     """
     h, w = base_lin.shape[:2]
+    # Stage 0: coarse FFT check only to catch giant bumps (> 20px)
     cdy, cdx = _estimate_shift_coarse(base_lin, over_lin, max_shift=max_shift)
-    # Reject false coarse shifts immediately before Stage 2
-    if cdy != 0 or cdx != 0:
+    if abs(cdy) < 16 and abs(cdx) < 16:
+        cdy, cdx = 0, 0
+    elif abs(cdy) > 0 or abs(cdx) > 0:
         vdy, vdx = _verify_shift_improves_l1(base_lin, over_lin, float(cdy), float(cdx))
         cdy, cdx = int(round(vdy)), int(round(vdx))
 
-    # Stage 2: full-resolution center patch (step=1)
-    margin = max(abs(cdy), abs(cdx)) + 28
-    ph = min(1024, h - 2 * margin)
-    pw = min(1024, w - 2 * margin)
-    if ph < 96 or pw < 96:
-        return _verify_shift_improves_l1(base_lin, over_lin, float(cdy), float(cdx))
+    # Stage 1: 5 interior tiles (TL, TR, CT, BL, BR) covering the film gate
+    margin = max(abs(cdy), abs(cdx)) + 4
+    th = min(560, max(128, (h - 2 * margin) // 3))
+    tw = min(560, max(128, (w - 2 * margin) // 3))
+    if h < th + 2 * margin or w < tw + 2 * margin:
+        return dict(dy=0.0, dx=0.0, affine=None, model="none", tiles_used=0)
 
-    cy, cx = h // 2, w // 2
-    y0, y1 = cy - ph // 2, cy + ph // 2
-    x0, x1 = cx - pw // 2, cx + pw // 2
-    b = base_lin[y0:y1, x0:x1] @ decast.LUMA_W
-    o = over_lin[y0 - cdy : y1 - cdy, x0 - cdx : x1 - cdx] @ decast.LUMA_W
+    centers = [
+        (int(h * 0.25), int(w * 0.30)),
+        (int(h * 0.25), int(w * 0.70)),
+        (int(h * 0.50), int(w * 0.50)),
+        (int(h * 0.75), int(w * 0.30)),
+        (int(h * 0.75), int(w * 0.70)),
+    ]
 
-    vb = _erode_mask_2px((b > 0.008) & (b < 0.84))
-    vo = _erode_mask_2px((o > 0.008) & (o < 0.84))
-    valid_both = vb & vo
-    if float(valid_both.mean()) < 0.02:
-        return _verify_shift_improves_l1(base_lin, over_lin, float(cdy), float(cdx))
+    obs = []
+    for cy, cx in centers:
+        y0 = max(margin, min(h - margin - th, cy - th // 2))
+        y1 = y0 + th
+        x0 = max(margin, min(w - margin - tw, cx - tw // 2))
+        x1 = x0 + tw
+        bt = base_lin[y0:y1, x0:x1] @ decast.LUMA_W
+        ot = over_lin[y0 - cdy : y1 - cdy, x0 - cdx : x1 - cdx] @ decast.LUMA_W
+        r = _pyramid_tile_shift(bt, ot, max_coarse_px=24)
+        if r is not None and np.isfinite(r["e0"]) and r["e0"] > 0:
+            obs.append(dict(
+                yc=0.5 * (y0 + y1),
+                xc=0.5 * (x0 + x1),
+                dy=float(cdy) + r["dy"],
+                dx=float(cdx) + r["dx"],
+                e0=r["e0"],
+                e1=r["e1"],
+            ))
 
-    lb = np.log(np.maximum(b, np.float32(1e-4)))
-    lo = np.log(np.maximum(o, np.float32(1e-4)))
-    gb = (np.abs(np.diff(lb, axis=1, prepend=lb[:, :1])) + np.abs(np.diff(lb, axis=0, prepend=lb[:1, :]))) * vb
-    go = (np.abs(np.diff(lo, axis=1, prepend=lo[:, :1])) + np.abs(np.diff(lo, axis=0, prepend=lo[:1, :]))) * vo
-    if float(gb.std()) < 1e-5 or float(go.std()) < 1e-5:
-        return _verify_shift_improves_l1(base_lin, over_lin, float(cdy), float(cdx))
+    if not obs:
+        return dict(dy=0.0, dx=0.0, affine=None, model="none", tiles_used=0)
 
-    wy = np.hanning(gb.shape[0]).astype(np.float32)[:, None]
-    wx = np.hanning(gb.shape[1]).astype(np.float32)[None, :]
-    gb = (gb - gb.mean()) * wy * wx
-    go = (go - go.mean()) * wy * wx
-    F1 = np.fft.rfft2(gb.astype(np.float32))
-    F2 = np.fft.rfft2(go.astype(np.float32))
-    cross = F1 * np.conj(F2)
-    corr = np.fft.irfft2(cross / np.maximum(np.abs(cross), np.float32(1e-6)), s=gb.shape)
-    sh, sw = corr.shape
-    r = max(2, min(24, sh // 6, sw // 6))
-    win = np.roll(np.roll(corr, r, axis=0), r, axis=1)[: 2 * r + 1, : 2 * r + 1]
-    iy, ix = np.unravel_index(int(np.argmax(win)), win.shape)
-    peak = float(win[iy, ix])
-    if peak < 0.025:
-        return _verify_shift_improves_l1(base_lin, over_lin, float(cdy), float(cdx))
+    # Outlier rejection relative to tile median (handles a tile with featureless sky or glare)
+    dys = np.array([o["dy"] for o in obs], dtype=np.float64)
+    dxs = np.array([o["dx"] for o in obs], dtype=np.float64)
+    med_dy = float(np.median(dys))
+    med_dx = float(np.median(dxs))
+    inliers = [o for o in obs if np.hypot(o["dy"] - med_dy, o["dx"] - med_dx) <= 2.5]
+    if not inliers:
+        inliers = obs
 
-    fdy = int(iy - r)
-    fdx = int(ix - r)
+    # Global L1 improvement check across all inlier tiles (skip shift if residual didn't genuinely improve)
+    sum_e0 = sum(o["e0"] for o in inliers)
+    sum_e1 = sum(o["e1"] for o in inliers)
+    if sum_e1 >= sum_e0 * 0.97:
+        return dict(dy=0.0, dx=0.0, affine=None, model="none", tiles_used=len(inliers))
 
-    # Stage 3: direct ±2px normalized L1 verification & parabolic sub-pixel refinement
-    est_k = float(np.median(o[valid_both] / np.maximum(b[valid_both], np.float32(1e-5))))
-    if not np.isfinite(est_k) or est_k <= 0:
-        est_k = 1.0
-    o_norm = o / np.float32(est_k)
-    sr = 2
-    pad = max(abs(fdy), abs(fdx)) + sr + 1
-    if ph > 2 * pad + 16 and pw > 2 * pad + 16:
-        b_in = b[pad : ph - pad, pad : pw - pad]
-        m_b = (b_in > 0.01) & (b_in < 0.82)
-        grid = np.full((2 * sr + 1, 2 * sr + 1), np.inf, dtype=np.float64)
-        for ddy in range(-sr, sr + 1):
-            for ddx in range(-sr, sr + 1):
-                ty = fdy + ddy
-                tx = fdx + ddx
-                o_s = o_norm[pad - ty : ph - pad - ty, pad - tx : pw - pad - tx]
-                o_raw = o[pad - ty : ph - pad - ty, pad - tx : pw - pad - tx]
-                mk = m_b & (o_raw > 0.01) & (o_raw < 0.85)
-                if int(mk.sum()) >= 256:
-                    grid[ddy + sr, ddx + sr] = float(np.mean(np.abs(o_s[mk] - b_in[mk])))
-        if np.isfinite(grid).any():
-            by, bx = np.unravel_index(int(np.argmin(grid)), grid.shape)
-            best_dy = float(fdy + (by - sr))
-            best_dx = float(fdx + (bx - sr))
-            if 0 < by < 2 * sr and np.isfinite(grid[by - 1, bx]) and np.isfinite(grid[by + 1, bx]):
-                denom = grid[by - 1, bx] - 2.0 * grid[by, bx] + grid[by + 1, bx]
-                if denom > 1e-9:
-                    best_dy += float(np.clip(0.5 * (grid[by - 1, bx] - grid[by + 1, bx]) / denom, -0.5, 0.5))
-            if 0 < bx < 2 * sr and np.isfinite(grid[by, bx - 1]) and np.isfinite(grid[by, bx + 1]):
-                denom = grid[by, bx - 1] - 2.0 * grid[by, bx] + grid[by, bx + 1]
-                if denom > 1e-9:
-                    best_dx += float(np.clip(0.5 * (grid[by, bx - 1] - grid[by, bx + 1]) / denom, -0.5, 0.5))
-            return _verify_shift_improves_l1(base_lin, over_lin, float(cdy + best_dy), float(cdx + best_dx))
+    # Weighted median/mean translation baseline
+    weights = np.array([max(0.15, (o["e0"] - o["e1"]) / max(o["e0"], 1e-6)) for o in inliers], dtype=np.float64)
+    w_norm = weights / np.sum(weights)
+    avg_dy = float(np.sum(w_norm * np.array([o["dy"] for o in inliers])))
+    avg_dx = float(np.sum(w_norm * np.array([o["dx"] for o in inliers])))
 
-    return _verify_shift_improves_l1(base_lin, over_lin, float(cdy + fdy), float(cdx + fdx))
+    # Check if 6-DOF affine (translation + micro-rotation + micro-scale) significantly beats pure translation!
+    if len(inliers) >= 4:
+        xs = np.array([o["xc"] for o in inliers], dtype=np.float64)
+        ys = np.array([o["yc"] for o in inliers], dtype=np.float64)
+        # Ensure tiles span both X and Y axes
+        if (xs.max() - xs.min()) > w * 0.15 and (ys.max() - ys.min()) > h * 0.15:
+            # Fit x_src = x - dx = a*x + b*y + c,  y_src = y - dy = d*x + e*y + f
+            x_src = xs - np.array([o["dx"] for o in inliers], dtype=np.float64)
+            y_src = ys - np.array([o["dy"] for o in inliers], dtype=np.float64)
+            sw = np.sqrt(weights)
+            A = np.column_stack([xs, ys, np.ones_like(xs)]) * sw[:, None]
+            px, *_ = np.linalg.lstsq(A, x_src * sw, rcond=None)
+            py, *_ = np.linalg.lstsq(A, y_src * sw, rcond=None)
+            a, b, c = [float(v) for v in px]
+            d, e, f = [float(v) for v in py]
+            # Physical sanity bounds for copy-stand flex: <0.4 deg rotation & <0.6% scale
+            if abs(a - 1.0) < 0.006 and abs(e - 1.0) < 0.006 and abs(b) < 0.006 and abs(d) < 0.006:
+                pred_dx = xs - (a * xs + b * ys + c)
+                pred_dy = ys - (d * xs + e * ys + f)
+                obs_dx = np.array([o["dx"] for o in inliers], dtype=np.float64)
+                obs_dy = np.array([o["dy"] for o in inliers], dtype=np.float64)
+                rms_trans = float(np.sqrt(np.mean((obs_dx - avg_dx) ** 2 + (obs_dy - avg_dy) ** 2)))
+                rms_aff = float(np.sqrt(np.mean((obs_dx - pred_dx) ** 2 + (obs_dy - pred_dy) ** 2)))
+                # Corner displacement spread from linear terms
+                corner_spread = float(np.hypot((a - 1.0) * w + b * h, d * w + (e - 1.0) * h))
+                if corner_spread >= 0.35 and rms_trans >= 0.25 and rms_aff <= rms_trans * 0.72:
+                    cy_mid, cx_mid = 0.5 * h, 0.5 * w
+                    c_dx = cx_mid - (a * cx_mid + b * cy_mid + c)
+                    c_dy = cy_mid - (d * cx_mid + e * cy_mid + f)
+                    return dict(
+                        dy=round(float(c_dy), 2),
+                        dx=round(float(c_dx), 2),
+                        affine=(a, b, c, d, e, f),
+                        model="affine",
+                        tiles_used=len(inliers),
+                        corner_spread=round(corner_spread, 2),
+                    )
+
+    if abs(avg_dy) < 0.05 and abs(avg_dx) < 0.05:
+        return dict(dy=0.0, dx=0.0, affine=None, model="none", tiles_used=len(inliers))
+    return dict(
+        dy=round(avg_dy, 2),
+        dx=round(avg_dx, 2),
+        affine=None,
+        model="translation",
+        tiles_used=len(inliers),
+    )
+
+
+def _estimate_shift(base_lin, over_lin, max_shift=8):
+    """Estimate (dy, dx) sub-pixel micro-shift via 5-tile pyramid alignment."""
+    info = _estimate_alignment(base_lin, over_lin, max_shift=max_shift)
+    return float(info["dy"]), float(info["dx"])
+
+
+def _warp_affine_subpixel(img, coeffs):
+    """Apply 6-DOF float32 affine warp via Pillow's compiled C bilinear engine + clean edge padding."""
+    from PIL import Image
+    h, w = img.shape[:2]
+    a, b, c, d, e, f = coeffs
+    out = np.empty_like(img, dtype=np.float32)
+    for ch in range(3):
+        pil_ch = Image.fromarray(np.ascontiguousarray(img[..., ch], dtype=np.float32), mode="F")
+        warped = pil_ch.transform((w, h), Image.Transform.AFFINE, coeffs, resample=Image.Resampling.BILINEAR)
+        out[..., ch] = np.asarray(warped, dtype=np.float32)
+
+    # Replicate outer boundary pixels where affine warp sampled outside [0, w-1] x [0, h-1]
+    corners_x = [a * x + b * y + c for x in (0, w - 1) for y in (0, h - 1)]
+    corners_y = [d * x + e * y + f for x in (0, w - 1) for y in (0, h - 1)]
+    pad_l = max(0, int(np.ceil(-min(corners_x))) + 1)
+    pad_r = max(0, int(np.ceil(max(corners_x) - (w - 1))) + 1)
+    pad_t = max(0, int(np.ceil(-min(corners_y))) + 1)
+    pad_b = max(0, int(np.ceil(max(corners_y) - (h - 1))) + 1)
+    if 0 < pad_t < h // 4:
+        out[:pad_t] = out[pad_t : pad_t + 1]
+    if 0 < pad_b < h // 4:
+        out[h - pad_b :] = out[h - pad_b - 1 : h - pad_b]
+    if 0 < pad_l < w // 4:
+        out[:, :pad_l] = out[:, pad_l : pad_l + 1]
+    if 0 < pad_r < w // 4:
+        out[:, w - pad_r :] = out[:, w - pad_r - 1 : w - pad_r]
+    return out
 
 
 def _shift_image_subpixel(img, dy, dx):
@@ -319,14 +453,19 @@ def fuse_linear_stack(images, align=True):
     # Align to reference exposure (darkest for 2-shot, middle for 3+ shots so neighbors are <=3 EV away)
     ref_idx = 0 if n == 2 else (n // 2)
     shifts = [[0.0, 0.0] for _ in range(n)]
+    align_models = ["ref" if i == ref_idx else "none" for i in range(n)]
     if align:
         ref = sorted_imgs[ref_idx]
         for i in range(n):
             if i == ref_idx:
                 continue
-            dy, dx = _estimate_shift(ref, sorted_imgs[i])
-            shifts[i] = [round(float(dy), 2), round(float(dx), 2)]
-            if abs(dy) >= 0.05 or abs(dx) >= 0.05:
+            al = _estimate_alignment(ref, sorted_imgs[i])
+            dy, dx = float(al["dy"]), float(al["dx"])
+            shifts[i] = [round(dy, 2), round(dx, 2)]
+            align_models[i] = al["model"]
+            if al["model"] == "affine" and al["affine"] is not None:
+                sorted_imgs[i] = _warp_affine_subpixel(sorted_imgs[i], al["affine"])
+            elif al["model"] == "translation" and (abs(dy) >= 0.05 or abs(dx) >= 0.05):
                 sorted_imgs[i] = _shift_image_subpixel(sorted_imgs[i], dy, dx)
 
     # Chain exact linear exposure ratios across adjacent pairs (darkest -> ... -> brightest).
@@ -435,6 +574,7 @@ def fuse_linear_stack(images, align=True):
         swapped_order=swapped,
         align_shift=primary_shift,
         align_shifts=shifts,
+        align_models=align_models,
         over_coverage=round(over_used_px / max(total_px, 1), 3),
         input_count=n,
     )
