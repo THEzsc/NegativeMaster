@@ -41,20 +41,35 @@ extension WorkbenchState {
   }
 
   func refreshCameraStatus() {
+    guard !tetherBusy else { return }
     tetherBusy = true
     tetherError = nil
-    tetherMessage = "正在检测 USB 相机并释放 macOS 占用…"
+    tetherMessage = "正在检测 USB 相机…"
+    let workDir = tetherJSRWorkDir
     Task {
       do {
-        let r = try await analysisEngine.call(.object(["action": .string("camera_status"), "body": .object([:])]))
+        let r = try await tetherEngine.call(.object([
+          "action": .string("camera_status"),
+          "body": .object(["jsr_work_dir": .string(workDir)]),
+        ]))
         gphoto2Available = r["gphoto2_available"].bool
+        let jsr = r["jsr"]
+        if jsr != .null {
+          tetherJSRAvailable = jsr["available"].bool
+          if !jsr["model_name"].string.isEmpty { tetherJSRModelName = jsr["model_name"].string }
+        }
         if r["ok"].bool {
           cameraModel = r["model"].string
           cameraPort = r["port"].string
           cameraShutter = r["shutter"].string
           cameraShutterChoices = r["shutter_choices"].array.map(\.string)
           cameraISO = r["iso"].string
+          cameraISOChoices = r["iso_choices"].array.map(\.string)
           cameraAperture = r["aperture"].string
+          cameraExpProgram = r["exp_program"].string
+          cameraCaptureTarget = r["capture_target"].string
+          cameraPixelShiftSupported = r["pixel_shift_supported"].bool
+          cameraWarnings = r["warnings"].array.map(\.string)
           if tetherBaseShutter.isEmpty || !cameraShutterChoices.contains(tetherBaseShutter) {
             tetherBaseShutter = cameraShutter
           }
@@ -63,6 +78,9 @@ extension WorkbenchState {
           cameraModel = ""
           cameraPort = ""
           cameraShutterChoices = []
+          cameraISOChoices = []
+          cameraPixelShiftSupported = false
+          cameraWarnings = []
           tetherMessage = r["error"].string
         }
       } catch {
@@ -205,6 +223,10 @@ struct TetherCaptureSheet: View {
                 Text(s.cameraModel.isEmpty ? "未检测到 USB 相机" : s.cameraModel).font(.headline)
                 if !s.cameraModel.isEmpty {
                   Text("快门 \(s.cameraShutter) · ISO \(s.cameraISO) · 光圈 \(s.cameraAperture)").font(.caption).foregroundStyle(.secondary)
+                  if s.cameraISO.localizedCaseInsensitiveContains("auto") {
+                    Text("⚠️ 相机当前为 Auto ISO，拍摄前请改为固定 ISO（如 ISO 100），避免包围曝光被自动抵消")
+                      .font(.caption).foregroundStyle(.orange)
+                  }
                 } else if !s.gphoto2Available {
                   Text("需先在终端运行：brew install gphoto2").font(.caption.monospaced()).foregroundStyle(.orange).textSelection(.enabled)
                 } else {

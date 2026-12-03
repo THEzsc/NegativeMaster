@@ -219,7 +219,7 @@ def handle(message):
     global _decode_params, _preview_mode, _preview_side
     action = message.get('action','api')
     body = message.get('body',{})
-    _preview_mode = action in ('render', 'negative', 'autocrop', 'wbtemp', 'analyze_gamma', 'sample_roll_frame')
+    _preview_mode = action in ('render', 'negative', 'autocrop', 'wbtemp', 'analyze_gamma', 'sample_roll_frame', 'analyze_darkroom_tone', 'preview_for_vision')
     _preview_side = 720 if body.get('interactive') and action == 'render' else 1500
     if action == 'bootstrap':
         from native_sync import catalog
@@ -296,6 +296,78 @@ def handle(message):
     if action == 'calibrate_roll_base':
         import conversion_advisor
         return conversion_advisor.calibrate_roll_base(body.get('samples') or [])
+    if action == 'refine_roll_crop':
+        return dict(
+            ok=True,
+            items=decast.refine_roll_crop_consensus(
+                body.get('items') or [],
+                max_edge_deviation=float(body.get('max_edge_deviation', 0.035)),
+                aspect_lock=str(body.get('aspect_lock', 'free') or 'free'),
+            ),
+        )
+    if action == 'analyze_darkroom_tone':
+        import conversion_advisor
+        p = body.get('params') or {}
+        _decode_params = p
+        gui.load_full(body['path'], p.get('raw_denoise', False))
+        opts = dict(vars(gui.make_opts(p)))
+        return conversion_advisor.analyze_darkroom_tone(
+            gui.CACHE['prev'],
+            opts,
+            neutral_bw_positive=bool(body.get('neutral_bw_positive', True)),
+        )
+    if action == 'preview_for_vision':
+        from PIL import Image
+        import numpy as np
+        p = dict(body.get('params') or {})
+        _decode_params = p
+        gui.load_full(body['path'], p.get('raw_denoise', False))
+        # Render unrotated, unmirrored positive preview (800px) so Vision tests all 4x2 orientations cleanly
+        vp = dict(p)
+        vp['rotate'] = 0
+        vp['flip'] = 'none'
+        vp['level_angle'] = 0.0
+        vp['crop_rect'] = None
+        if vp.get('mode') == 'positive':
+            vp['wb'] = 'none'
+            vp['gamma'] = float(vp.get('gamma', 2.1) or 2.1)
+        pos = decast.convert_negative(gui.CACHE['prev'], gui.make_opts(vp))
+        im = Image.fromarray((np.clip(pos, 0.0, 1.0) * 255.0).astype(np.uint8))
+        im.thumbnail((800, 800), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        im.save(buf, format='JPEG', quality=85)
+        return dict(ok=True, bytes=base64.b64encode(buf.getvalue()).decode(), width=im.width, height=im.height)
+    if action == 'hdr_batch_scan':
+        import hdr_batch
+        return hdr_batch.scan_hdr_groups(body['directory'])
+    if action == 'hdr_batch_merge_one':
+        import hdr_batch
+        return hdr_batch.merge_hdr_group(
+            list(body['paths']),
+            body['out_dir'],
+            seq_index=int(body.get('seq_index', 1)),
+            mode=str(body.get('mode', 'bw') or 'bw'),
+            align=bool(body.get('align', True)),
+            compress=bool(body.get('compress', True)),
+        )
+    if action == 'hdr_batch_manifest':
+        import hdr_batch
+        mpath = hdr_batch.write_batch_manifest(
+            body['out_dir'],
+            body.get('merged') or [],
+            body.get('skipped') or [],
+            mode=str(body.get('mode', 'bw') or 'bw'),
+        )
+        return dict(ok=True, manifest=mpath)
+    if action == 'qc_contact_sheet':
+        import hdr_batch
+        paths = list(body.get('paths') or [])
+        out_path = body['out']
+        cols = int(body.get('cols', 4) or 4)
+        def _load_params(path):
+            adj = adjustments(path)
+            return dict(vars(gui.make_opts(adj['params'])))
+        return hdr_batch.generate_qc_contact_sheet(paths, out_path, _load_params, cols=cols)
     if action == 'prefetch':
         paths = body.get('paths') or []
         p = body.get('params') or {}
@@ -363,7 +435,66 @@ def handle(message):
         return camera_tether.detect_cameras(release_lock=bool(body.get('release_lock', True)))
     if action == 'camera_status':
         import camera_tether
-        return camera_tether.get_camera_status(port=body.get('port'))
+        return camera_tether.get_camera_status(
+            port=body.get('port'),
+            jsr_work_dir=body.get('jsr_work_dir') or None,
+        )
+    if action == 'camera_liveview_frame':
+        import camera_tether
+        return camera_tether.get_live_view_frame(port=body.get('port') or None)
+    if action == 'camera_liveview_stop':
+        import camera_tether
+        return camera_tether.stop_live_view()
+    if action == 'camera_set_settings':
+        import camera_tether
+        return camera_tether.set_camera_settings(
+            port=body.get('port') or None,
+            shutter=body.get('shutter') or None,
+            iso=body.get('iso') or None,
+            save_target=body.get('save_target'),
+            pixel_shift=body.get('pixel_shift'),
+            capture_mode=body.get('capture_mode') or None,
+            live_view_effect=body.get('live_view_effect'),
+        )
+    if action == 'camera_auto_meter':
+        import camera_tether
+        return camera_tether.auto_meter_exposure(
+            port=body.get('port') or None,
+            target_iso=str(body.get('target_iso') or '100'),
+            target_p98=float(body.get('target_p98', 0.86)),
+        )
+    if action == 'camera_capture_pro':
+        import camera_tether
+        return camera_tether.capture_pro(
+            output_dir=body['output_dir'],
+            prefix=str(body.get('prefix') or 'Scan'),
+            save_target=str(body.get('save_target') or 'card'),
+            hdr_enabled=bool(body.get('hdr_enabled', False)),
+            hdr_method=str(body.get('hdr_method') or 'hw_brk3'),
+            pixel_shift_enabled=bool(body.get('pixel_shift_enabled', False)),
+            pixel_shift_engine=str(body.get('pixel_shift_engine') or 'jsr'),
+            jsr_work_dir=body.get('jsr_work_dir') or None,
+            base_shutter=body.get('base_shutter') or None,
+            iso=body.get('iso') or None,
+            delta_ev=float(body.get('delta_ev', 3.0)),
+            settle_sec=float(body.get('settle_sec', 0.15)),
+            brk_hold_margin=float(body.get('brk_hold_margin', 0.36)),
+            align=bool(body.get('align', True)),
+            port=body.get('port') or None,
+            auto_process=bool(body.get('auto_process', False)),
+            prefer_session=True,
+        )
+    if action == 'merge_multi_exposure':
+        import hdr_merge
+        return hdr_merge.merge_multi_exposure_files(
+            list(body['paths']),
+            body['out'],
+            align=bool(body.get('align', True)),
+            raw_denoise=bool(body.get('raw_denoise', False)),
+            no_camera_wb=bool(body.get('no_camera_wb', False)),
+            no_autorotate=bool(body.get('no_autorotate', False)),
+            input_gamma=str(body.get('input_gamma', 'srgb')),
+        )
     if action == 'camera_capture_bracket':
         import camera_tether
         return camera_tether.capture_dual_bracket(
@@ -371,10 +502,18 @@ def handle(message):
             prefix=str(body.get('prefix') or 'Scan'),
             base_shutter=body.get('base_shutter') or None,
             delta_ev=float(body.get('delta_ev', 3.0)),
-            settle_sec=float(body.get('settle_sec', 0.35)),
+            settle_sec=float(body.get('settle_sec', 0.45)),
             auto_merge=bool(body.get('auto_merge', True)),
             align=bool(body.get('align', True)),
             port=body.get('port') or None,
+        )
+    if action == 'merge_pixel_shift':
+        import pixel_shift
+        return pixel_shift.merge_pixel_shift(
+            raw_paths=list(body['raw_paths']),
+            out_path=body['out'],
+            engine=str(body.get('engine') or 'jsr'),
+            work_dir=body.get('jsr_work_dir') or None,
         )
     if action == 'merge_dual_exposure':
         import hdr_merge

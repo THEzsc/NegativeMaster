@@ -19,10 +19,22 @@ struct RollSuggestion: Identifiable {
       let r = patch["crop_rect"].array.map(\.double)
       return String(format: "画面 %.0f%% × %.0f%% · 校平 %+.2f°", (r[2]-r[0])*100, (r[3]-r[1])*100, patch["level_angle"].double)
     }
+    if patch["rotate"] != .null || patch["flip"] != .null {
+      let rot = Int(patch["rotate"].double)
+      let fl = patch["flip"].string == "h" ? "水平镜像" : "不镜像"
+      return "旋转 \(rot)° · \(fl)"
+    }
     if patch["roll_dmin"] != .null {
       let key = report["parameter_key"].string.isEmpty ? "gamma" : report["parameter_key"].string
       let gPart = patch[key] != .null ? String(format: " · %@ %.3f", key == "nd_gamma" ? "反差" : "Gamma", patch[key].double) : ""
       return "锁定整卷片基 · 智能灰边 · 染料解耦\(gPart)"
+    }
+    if patch["filmic_rolloff"] != .null && patch["highlights"] != .null {
+      let ev = patch["exposure"].double
+      let hi = patch["highlights"].double
+      let sh = patch["shadows"].double
+      let bl = patch["blacks"].double
+      return String(format: "曝光 %+.2f · 高光 %+.0f · 阴影 %+.0f · 黑色 %+.0f · Gamma %.2f", ev, hi, sh, bl, patch["gamma"].double)
     }
     let key = report["parameter_key"].string
     guard patch[key] != .null else { return note }
@@ -60,7 +72,40 @@ extension WorkbenchState {
   var automationTitle: String {
     if automationKind == "crop" { return "整卷自动裁剪与校平" }
     if automationKind == "smart_color" { return "整卷智能校色（片基 + 灰边 + 解耦 + Gamma）" }
+    if automationKind == "darkroom_tone" { return "整卷暗房自动影调（黑白 / 正冲 / HDR）" }
+    if automationKind == "vision_orient" { return "整卷智能扶正与镜像（Vision）" }
     return "整卷逐张 Gamma 分析"
+  }
+
+  func generateQCContactSheet() {
+    guard ready, !busy, !filteredPhotos.isEmpty, let dir = folder else { return }
+    let paths = filteredPhotos.map(\.path)
+    let outPath = dir.appendingPathComponent("00_整卷质检接触印相.jpg").path
+    busy = true
+    status = "正在生成整卷质检接触印相（\(paths.count) 张）…"
+    Task {
+      do {
+        if let active = parameterPath == selected ? selected : nil {
+          _ = try? await engine.call(.object(["action": .string("save"), "body": .object([
+            "path": .string(active), "params": params, "sidecar": .bool(true),
+          ])]))
+        }
+        let r = try await analysisEngine.call(.object([
+          "action": .string("qc_contact_sheet"),
+          "body": .object([
+            "paths": .array(paths.map { .string($0) }),
+            "out": .string(outPath),
+            "cols": .number(Double(paths.count <= 12 ? 4 : 5)),
+          ]),
+        ]))
+        let url = URL(fileURLWithPath: r["out"].string)
+        status = "质检接触印相已生成：\(url.lastPathComponent)"
+        NSWorkspace.shared.open(url)
+      } catch {
+        self.error = error.localizedDescription
+      }
+      busy = false
+    }
   }
   var automationChosen: Int { automationRows.filter { $0.included && $0.eligible && !$0.applied }.count }
   var automationUndoCount: Int { automationRows.filter { $0.applied && $0.undoID != nil }.count }
@@ -98,8 +143,93 @@ extension WorkbenchState {
     }
   }
   func runRollAnalysis(paths: [String], request: (J) async throws -> J) async {
-    let kind = automationKind, useReference = useRollReference
-    automationRows = []; automationDone = 0; automationTotal = paths.count
+    let kind = automationKind, useReference = useRollReference, borderMode = cropBorderMode
+    let consensusOn = useRollConsensus, aspectLock = cropAspectLock, neutralPos = neutralBWPositive
+    automationRows = []; automationDone = 0; automationTotal = paths.count; visionRollVoteNote = ""
+    if kind == "darkroom_tone" {
+      for path in paths {
+        if automationStop { break }
+        automationName = "暗房分析 · " + URL(fileURLWithPath: path).lastPathComponent
+        do {
+          let snap = try await request(.object(["action": .string("batch_snapshot"), "body": .object(["path": .string(path)])]))
+          if automationStop { break }
+          let res = try await request(.object(["action": .string("analyze_darkroom_tone"), "body": .object([
+            "path": .string(path),
+            "params": snap["params"],
+            "neutral_bw_positive": .bool(neutralPos),
+          ])]))
+          let patch = res["patch"]
+          var row = RollSuggestion(path: path, before: snap["params"], token: snap["token"], patch: patch, included: patch != .null)
+          let qAfter = res["metrics"]["after_q"].array.map(\.double)
+          let qText = qAfter.count == 3 ? String(format: " · 亮度[%.2f, %.2f, %.2f]", qAfter[0], qAfter[1], qAfter[2]) : ""
+          row.note = res["summary"].string + qText
+          automationRows.append(row)
+        } catch {
+          automationRows.append(RollSuggestion(path: path, note: error.localizedDescription))
+        }
+        automationDone += 1
+      }
+      automationStopped = automationStop && automationDone < automationTotal
+      automationPhase = "review"
+      return
+    }
+    if kind == "vision_orient" {
+      var frames: [(path: String, snap: J, res: VisionOrientation.FrameResult)] = []
+      for path in paths {
+        if automationStop { break }
+        automationName = "Vision 识别 · " + URL(fileURLWithPath: path).lastPathComponent
+        do {
+          let snap = try await request(.object(["action": .string("batch_snapshot"), "body": .object(["path": .string(path)])]))
+          if automationStop { break }
+          let prev = try await request(.object(["action": .string("preview_for_vision"), "body": .object([
+            "path": .string(path),
+            "params": snap["params"],
+          ])]))
+          if let cg = VisionOrientation.decodeJPEG(prev["bytes"].string) {
+            let vRes = VisionOrientation.analyze(path: path, cgImage: cg)
+            frames.append((path, snap, vRes))
+          } else {
+            automationRows.append(RollSuggestion(path: path, before: snap["params"], token: snap["token"], note: "无法解码预览图"))
+          }
+        } catch {
+          automationRows.append(RollSuggestion(path: path, note: error.localizedDescription))
+        }
+        automationDone += 1
+      }
+      let existingFlip = frames.first?.snap["params"]["flip"].string == "h" ? "h" : "none"
+      let vote = VisionOrientation.voteRollMirroring(frames.map(\.res), defaultFlip: existingFlip)
+      visionRollVoteNote = vote.textEvidenceFrames > 0
+        ? "整卷药膜面镜像投票：\(vote.recommendedFlip == "h" ? "建议水平镜像（flip=h）" : "无需镜像") · 依据 \(vote.textEvidenceFrames) 张文字帧（置信度 \(vote.confidence)）"
+        : "整卷未检测到足够清晰文字，保留当前镜像设置（\(vote.recommendedFlip == "h" ? "flip=h" : "none")），仅依据人脸/构图扶正旋转"
+      for (path, snap, vRes) in frames {
+        let pick = vRes.bestRotate(forFlip: vote.recommendedFlip)
+        let curRot = Int(snap["params"]["rotate"].double)
+        let curFlip = snap["params"]["flip"].string
+        let targetRot = pick.score >= 0.8 ? pick.rotate : curRot
+        let patch: J = .object([
+          "rotate": .number(Double(targetRot)),
+          "flip": .string(vote.recommendedFlip),
+          "emulsion_mirrored": .bool(vote.recommendedFlip == "h"),
+        ])
+        let changed = (targetRot != curRot) || (vote.recommendedFlip != curFlip)
+        var evidence: [String] = []
+        if !pick.sample.isEmpty { evidence.append("文字「\(pick.sample)」") }
+        if pick.faces > 0 { evidence.append("检测到 \(pick.faces) 张人脸") }
+        if evidence.isEmpty { evidence.append("无显著文字/人脸，保持旋转 \(curRot)°") }
+        let row = RollSuggestion(
+          path: path,
+          before: snap["params"],
+          token: snap["token"],
+          patch: patch,
+          included: changed || vote.textEvidenceFrames > 0,
+          note: evidence.joined(separator: " · ")
+        )
+        automationRows.append(row)
+      }
+      automationStopped = automationStop && automationDone < automationTotal
+      automationPhase = "review"
+      return
+    }
     if kind == "smart_color" {
       // Phase 1: joint film-base Dmin estimation across all color negative frames.
       var snapshots: [(path: String, snap: J)] = []
@@ -168,6 +298,7 @@ extension WorkbenchState {
       automationPhase = "review"
       return
     }
+    var rawCropItems: [(idx: Int, path: String, snap: J, res: J)] = []
     for path in paths {
       if automationStop { break }
       automationName = URL(fileURLWithPath: path).lastPathComponent
@@ -179,13 +310,51 @@ extension WorkbenchState {
         if kind == "crop" {
           action = "autocrop"; body["path"] = .string(path)
           body["level"] = .bool(true); body["use_reference"] = .bool(useReference)
+          body["border_mode"] = .string(borderMode)
+          body["aspect_lock"] = .string(aspectLock)
         } else {
           action = "analyze_gamma"; body = .object(["path": .string(path), "params": body])
         }
         let result = try await request(.object(["action": .string(action), "body": body]))
-        automationRows.append(.analyzed(path: path, snapshot: snapshot, result: result, kind: kind))
+        let row = RollSuggestion.analyzed(path: path, snapshot: snapshot, result: result, kind: kind)
+        if kind == "crop" {
+          rawCropItems.append((automationRows.count, path, snapshot, result))
+        }
+        automationRows.append(row)
       } catch { automationRows.append(RollSuggestion(path: path, note: error.localizedDescription)) }
       automationDone += 1
+    }
+    // Phase 2 for crop: apply Roll Gate Consensus across all analyzed frames to snap outlier edges!
+    if kind == "crop", consensusOn, rawCropItems.count >= 3, !automationStop {
+      let payload = rawCropItems.map { item -> J in
+        .object([
+          "rect": item.res["rect"],
+          "angle": item.res["angle"],
+          "detected_edges": item.res["detected_edges"],
+          "status": item.res["status"],
+          "leveled": item.res["leveled"],
+          "analysis_shape": item.res["analysis_shape"],
+        ])
+      }
+      if let refined = try? await request(.object([
+        "action": .string("refine_roll_crop"),
+        "body": .object([
+          "items": .array(payload),
+          "max_edge_deviation": .number(0.035),
+          "aspect_lock": .string(aspectLock),
+        ]),
+      ])) {
+        let outItems = refined["items"].array
+        if outItems.count == rawCropItems.count {
+          for (j, entry) in rawCropItems.enumerated() {
+            let rItem = outItems[j]
+            var updated = RollSuggestion.analyzed(path: entry.path, snapshot: entry.snap, result: rItem, kind: "crop")
+            let note = rItem["consensus_note"].string
+            if !note.isEmpty { updated.note = note }
+            automationRows[entry.idx] = updated
+          }
+        }
+      }
     }
     automationStopped = automationStop && automationDone < automationTotal
     automationPhase = "review"
@@ -245,10 +414,32 @@ struct RollAutomationSheet: View {
           Text("所选照片 · \(s.visibleCheckedPhotos.count) 张").tag("selected")
         }
         if s.automationKind == "crop" {
+          Picker("片边类型", selection: bindings.cropBorderMode) {
+            Text("自动判断（推荐）").tag("auto")
+            Text("周围有黑边（片夹 / 齿孔）").tag("dark_holder")
+            Text("周围无黑边（纯亮片基）").tag("bright_base")
+            Text("120 中画幅（白背光 + 内黑边双层剥离）").tag("medium_120")
+            Text("正冲反转片（纯黑片夹亮片窗）").tag("positive_slide")
+          }
+          Picker("锁定画幅比例", selection: bindings.cropAspectLock) {
+            Text("自由（保留实测片窗）").tag("free")
+            Text("1:1（6×6 正方形）").tag("1:1")
+            Text("4:3（645 中画幅）").tag("4:3")
+            Text("3:2（135 全画幅）").tag("3:2")
+          }
+          Toggle("整卷片框共识（自动修正漏光 / 暗边离群帧）", isOn: bindings.useRollConsensus)
           Toggle("参考同卷已调照片", isOn: bindings.useRollReference)
-          Text("无法识别片框的照片将跳过").foregroundStyle(.secondary)
+          Text("无法识别片框的照片将由共识补全或跳过").foregroundStyle(.secondary)
+        } else if s.automationKind == "darkroom_tone" {
+          Toggle("正冲反转片转为纯中性黑白（去背光偏色）", isOn: bindings.neutralBWPositive)
+          Text("依据每张裁剪区内的亮度分布与 HDR 跨度，自动平衡黑场去雾、高光滚降与暗部细节。").foregroundStyle(.secondary)
+        } else if s.automationKind == "vision_orient" {
+          Text("使用 macOS 原生 Vision 引擎检测每张的人脸与中英文文字方向，并整卷投票判断药膜面水平镜像。").foregroundStyle(.secondary)
         }
       } else {
+        if !s.visionRollVoteNote.isEmpty && s.automationKind == "vision_orient" {
+          Text(s.visionRollVoteNote).font(.callout).foregroundStyle(.secondary)
+        }
         if s.automationRunning {
           ProgressView(value: Double(s.automationDone), total: Double(max(1, s.automationTotal)))
           Text("\(s.automationPhase == "analyzing" ? "分析" : s.automationPhase == "undoing" ? "撤销" : "保存") \(s.automationDone) / \(s.automationTotal) · \(s.automationName)")

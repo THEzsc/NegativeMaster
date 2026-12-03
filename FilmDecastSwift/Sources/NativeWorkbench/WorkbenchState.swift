@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 @MainActor @Observable final class WorkbenchState {
   enum Workspace: String, CaseIterable {
+    case capture = "拍摄"
     case develop = "调片"
     case sheet = "整卷排版"
     case archive = "胶卷库"
@@ -13,6 +14,7 @@ import UniformTypeIdentifiers
   let analysisEngine = EngineBridge(background: true)
   let previewEngine = EngineBridge()
   let detailEngine = EngineBridge(background: true, cancelTerminates: true)
+  let tetherEngine = EngineBridge(background: true)
   @ObservationIgnored private var prefetchTask: Task<Void, Never>?
   let archive = ArchiveState()
   var gammaAnalysis: J = .null
@@ -29,6 +31,8 @@ import UniformTypeIdentifiers
       invalidateDetail(resetDemand: true)
       if !selectionTool.isEmpty { selectionTool = "" }
       if zoom != 1 { zoom = 1 }
+      if oldValue == .capture { stopLiveView() }
+      if workspace == .capture { enterCaptureWorkspace() }
     }
   }
   var ready = false
@@ -72,6 +76,23 @@ import UniformTypeIdentifiers
   var automationTotal = 0
   var automationName = ""
   var automationError: String?
+  var useRollConsensus = true
+  var cropAspectLock = "free"
+  var neutralBWPositive = true
+  var visionRollVoteNote = ""
+  var showHDRBatch = false
+  var hdrBatchDir = ""
+  var hdrBatchGroups: [HDRBatchGroupItem] = []
+  var hdrBatchPhase = "idle"
+  var hdrBatchMode = "bw"
+  var hdrBatchAlign = true
+  var hdrBatchCompress = true
+  var hdrBatchDone = 0
+  var hdrBatchTotal = 0
+  var hdrBatchCurrent = ""
+  var hdrBatchStop = false
+  var hdrBatchError: String?
+  var hdrBatchOutDir = ""
   var showTransfer = false
   var transferDestination = "sheet"
   var transferScope = "all"
@@ -134,6 +155,9 @@ import UniformTypeIdentifiers
   var zoom = 1.0
   var selectionTool = ""
   var cropAspect = "free"
+  var cropBorderMode = UserDefaults.standard.string(forKey: "native.cropBorderMode") ?? "auto" {
+    didSet { UserDefaults.standard.set(cropBorderMode, forKey: "native.cropBorderMode") }
+  }
   var useRollReference = true
   var presetNames: [String] = []
   var selectedPreset = ""
@@ -176,11 +200,60 @@ import UniformTypeIdentifiers
   var tetherBusy = false
   var tetherMessage = ""
   var tetherError: String?
-  var tetherFolder = ""
-  var tetherPrefix = "Scan"
+  var tetherFolder = UserDefaults.standard.string(forKey: "native.tetherFolder") ?? "" {
+    didSet { UserDefaults.standard.set(tetherFolder, forKey: "native.tetherFolder") }
+  }
+  var tetherPrefix = UserDefaults.standard.string(forKey: "native.tetherPrefix") ?? "Scan" {
+    didSet { UserDefaults.standard.set(tetherPrefix, forKey: "native.tetherPrefix") }
+  }
+  var tetherSaveTarget = UserDefaults.standard.string(forKey: "native.tetherSaveTarget") ?? "both" {
+    didSet { UserDefaults.standard.set(tetherSaveTarget, forKey: "native.tetherSaveTarget") }
+  }
+  var tetherHDREnabled = UserDefaults.standard.bool(forKey: "native.tetherHDREnabled") {
+    didSet { UserDefaults.standard.set(tetherHDREnabled, forKey: "native.tetherHDREnabled") }
+  }
+  var tetherHDRMethod = UserDefaults.standard.string(forKey: "native.tetherHDRMethod") ?? "hw_brk3" {
+    didSet { UserDefaults.standard.set(tetherHDRMethod, forKey: "native.tetherHDRMethod") }
+  }
+  var tetherPixelShiftEnabled = UserDefaults.standard.bool(forKey: "native.tetherPixelShiftEnabled") {
+    didSet { UserDefaults.standard.set(tetherPixelShiftEnabled, forKey: "native.tetherPixelShiftEnabled") }
+  }
+  var tetherPixelShiftEngine = UserDefaults.standard.string(forKey: "native.tetherPixelShiftEngine") ?? "jsr" {
+    didSet { UserDefaults.standard.set(tetherPixelShiftEngine, forKey: "native.tetherPixelShiftEngine") }
+  }
+  var tetherJSRWorkDir = UserDefaults.standard.string(forKey: "native.tetherJSRWorkDir")
+    ?? "/Users/apple/Documents/Codex/2026-11-25/https-y-g-jiang-github-io/work" {
+    didSet { UserDefaults.standard.set(tetherJSRWorkDir, forKey: "native.tetherJSRWorkDir") }
+  }
+  var tetherJSRAvailable = false
+  var tetherJSRModelName = "JSR v9.8 (wgpu-v81-fast · K4 GreenFiLM RArm)"
+  var tetherAutoOpenDevelop = false
+  var tetherAutoProcess = UserDefaults.standard.bool(forKey: "native.tetherAutoProcess") {
+    didSet { UserDefaults.standard.set(tetherAutoProcess, forKey: "native.tetherAutoProcess") }
+  }
+  var tetherPendingMerges = 0
+  var tetherCardShotCount = 0
+  var tetherFastShootActive = false
   var tetherBaseShutter = ""
   var tetherDeltaEV = 3.0
-  var tetherSettleSec = 0.35
+  var tetherSettleSec = 0.15
+  var tetherBrkHoldMargin = UserDefaults.standard.object(forKey: "native.tetherBrkHoldMargin") as? Double ?? 0.36 {
+    didSet { UserDefaults.standard.set(tetherBrkHoldMargin, forKey: "native.tetherBrkHoldMargin") }
+  }
+  var tetherAutoShootDelay = UserDefaults.standard.object(forKey: "native.tetherAutoShootDelay") as? Double ?? 0.8 {
+    didSet { UserDefaults.standard.set(tetherAutoShootDelay, forKey: "native.tetherAutoShootDelay") }
+  }
+  var tetherAutoShootSensitivity = UserDefaults.standard.string(forKey: "native.tetherAutoShootSensitivity") ?? "normal" {
+    didSet { UserDefaults.standard.set(tetherAutoShootSensitivity, forKey: "native.tetherAutoShootSensitivity") }
+  }
+  var tetherAutoShootSound = UserDefaults.standard.object(forKey: "native.tetherAutoShootSound") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(tetherAutoShootSound, forKey: "native.tetherAutoShootSound") }
+  }
+  var autoShootEnabled = false
+  var autoShootPhase: AutoShootPhase = .off
+  var autoShootMotion = 0.0
+  var autoShootCount = 0
+  @ObservationIgnored var autoShootEngine = AutoShootEngine()
   var tetherAutoMerge = true
   var tetherAlign = true
   var tetherLastOutput = ""
@@ -189,9 +262,25 @@ import UniformTypeIdentifiers
   var cameraShutter = ""
   var cameraShutterChoices: [String] = []
   var cameraISO = ""
+  var cameraISOChoices: [String] = []
   var cameraAperture = ""
+  var cameraExpProgram = ""
+  var cameraCaptureTarget = ""
+  var cameraPixelShiftSupported = false
+  var cameraWarnings: [String] = []
+  var liveViewActive = false
+  var liveViewImage: NSImage?
+  var liveViewHistogram: J = .null
+  var liveViewMetrics: J = .null
+  var liveViewGrid = true
+  var liveViewInvert = false
+  var liveViewEffect = true
+  var liveViewFPS = 0.0
+  var capturedItems: [CapturedItem] = []
+  @ObservationIgnored var liveViewTask: Task<Void, Never>?
   var mergePathA = ""
   var mergePathB = ""
+  var psMergePaths: [String] = []
   var lastExport: URL?
   var inspector = true
   var expandedDevelopPanels = WorkbenchState.migratedDevelopPanels(UserDefaults.standard.stringArray(forKey: "native.expandedDevelopPanels"))
@@ -453,6 +542,7 @@ import UniformTypeIdentifiers
     acceptURLs([URL(fileURLWithPath: path)])
   }
   func flushBeforeQuit() async {
+    stopLiveView()
     if pendingAutoBefore != nil { commitAutoSync() }
     await filmTask?.value
     await syncTask?.value
@@ -836,14 +926,17 @@ import UniformTypeIdentifiers
     queueRender()
     persistSoon()
   }
-  func autoCrop() {
-    if pendingAutoBefore != nil { commitAutoSync { self.autoCrop() }; return }
+  func autoCrop() { autoCrop(borderMode: nil) }
+  func autoCrop(borderMode: String?) {
+    if pendingAutoBefore != nil { commitAutoSync { self.autoCrop(borderMode: borderMode) }; return }
     guard let path = selected, !busy else { return }
     busy = true
+    let mode = borderMode ?? cropBorderMode
     var b = params
     b["path"] = .string(path)
     b["level"] = .bool(true)
     b["use_reference"] = .bool(useRollReference)
+    b["border_mode"] = .string(mode)
     Task {
       do {
         let r = try await previewEngine.call(.object(["action": .string("autocrop"), "body": b]))
@@ -859,7 +952,12 @@ import UniformTypeIdentifiers
             queueRender()
             persistSoon()
           }
-          status = r["status"].string == "uncertain" ? "未找到可靠片框，已保留当前裁剪与角度" : "自动裁剪与校平完成"
+          let bt = r["border_type"].string
+          let typeLabel = bt == "dark_holder" ? "有黑边" : bt == "bright_base" ? "无黑边 · 亮片基" : "无明显边"
+          let count = Int(r["detected_edges"].double)
+          status = r["status"].string == "uncertain"
+            ? "未找到可靠片框，已保留当前裁剪与角度"
+            : "自动裁剪完成（\(typeLabel) · 实测 \(count)/4 边）"
         }
         busy = false
       } catch {

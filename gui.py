@@ -462,7 +462,9 @@ def api_autocrop():
                  if body.get("use_reference", True) else None)
     result = decast.detect_film_alignment(
         oriented, current_angle=float(body.get("level_angle", 0.0) or 0.0),
-        auto_level=bool(body.get("level", True)), reference=reference)
+        auto_level=bool(body.get("level", True)), reference=reference,
+        border_mode=str(body.get("border_mode", "auto") or "auto"),
+        aspect_lock=str(body.get("aspect_lock", "free") or "free"))
     return jsonify(ok=True, **result)
 
 
@@ -2012,9 +2014,9 @@ $("curve").addEventListener("pointermove",e=>{
   if(!cvDrag) return;
   const [x,y]=cvXY(e), {idx,pts}=cvDrag;
   const last=pts.length-1;
-  if(idx===0) pts[0][0]=0;                    // 端点只能上下动
-  else if(idx===last) pts[last][0]=1;
-  else pts[idx][0]=clamp(x,pts[idx-1][0]+0.02,pts[idx+1][0]-0.02);
+  if(idx===0) pts[0][0]=clamp(x,0,pts[1][0]-0.01);
+  else if(idx===last) pts[last][0]=clamp(x,pts[last-1][0]+0.01,1);
+  else pts[idx][0]=clamp(x,pts[idx-1][0]+0.01,pts[idx+1][0]-0.01);
   pts[idx][1]=y;
   setCv(curCh,pts); drawCurve();
   sched();  // 拖曲线点实时渲染

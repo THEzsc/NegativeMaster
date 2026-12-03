@@ -6,6 +6,7 @@ struct WorkbenchInspector: View {
   var mode: WorkbenchState.Workspace = .develop
   @State private var hslBand = "red"
   @State private var curveChannel = "curve"
+  @State private var vectorscopeExpanded = false
   var body: some View {
     VStack(spacing: 0) {
       HStack {
@@ -16,22 +17,50 @@ struct WorkbenchInspector: View {
         }
       }.padding(16)
       if mode == .develop {
-        HStack(spacing: 8) {
-          HistogramView(data: ["r", "g", "b"].map { s.histogram[$0].array.map { Float($0.double) } })
-            .frame(height: 92)
-          VectorscopeView(trace: s.vectorscope, zoom2x: bindings.vectorscopeZoom2x)
-            .frame(width: 92, height: 92)
-        }.padding(.horizontal, 16)
+        if vectorscopeExpanded {
+          VStack(spacing: 8) {
+            HistogramView(data: ["r", "g", "b"].map { s.histogram[$0].array.map { Float($0.double) } })
+              .frame(height: 62)
+            VectorscopeView(
+              trace: s.vectorscope,
+              zoom2x: bindings.vectorscopeZoom2x,
+              expanded: $vectorscopeExpanded
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: 256)
+          }.padding(.horizontal, 16)
+        } else {
+          HStack(spacing: 8) {
+            HistogramView(data: ["r", "g", "b"].map { s.histogram[$0].array.map { Float($0.double) } })
+              .frame(height: 96)
+            VectorscopeView(
+              trace: s.vectorscope,
+              zoom2x: bindings.vectorscopeZoom2x,
+              expanded: $vectorscopeExpanded
+            )
+            .frame(width: 96, height: 96)
+          }.padding(.horizontal, 16)
+        }
         HStack {
           Button(s.selectionTool == "crop" ? "完成裁剪" : "裁剪") {
             s.selectionTool = s.selectionTool == "crop" ? "" : "crop"
             if s.selectionTool == "crop" { s.revealDevelopPanel("crop") }
           }
           Menu("自动") {
-            Button("裁剪这张", action: s.autoCrop)
-            Button("整卷裁剪…") { s.presentRollAutomation("crop") }
-            Button("整卷智能校色…") { s.presentRollAutomation("smart_color") }
+            Button("裁剪这张（自动判断有/无黑边）") { s.autoCrop() }
+            Button("裁剪这张（按有黑边/片夹）") { s.autoCrop(borderMode: "dark_holder") }
+            Button("裁剪这张（按无黑边/纯片基）") { s.autoCrop(borderMode: "bright_base") }
+            Button("裁剪这张（120 双层去边）") { s.autoCrop(borderMode: "medium_120") }
+            Button("裁剪这张（正冲反转片暗片夹）") { s.autoCrop(borderMode: "positive_slide") }
+            Divider()
+            Button("整卷裁剪（含共识纠偏）…") { s.presentRollAutomation("crop") }
+            Button("整卷智能扶正与镜像（Vision）…") { s.presentRollAutomation("vision_orient") }
+            Button("整卷暗房自动影调（黑白 / 正冲）…") { s.presentRollAutomation("darkroom_tone") }
+            Button("整卷智能校色（彩负）…") { s.presentRollAutomation("smart_color") }
             Button("逐张估计整卷 Gamma…") { s.presentRollAutomation("gamma") }
+            Divider()
+            Button("整卷智能分组与批量 HDR 合成…") { s.presentHDRBatchSheet() }
+            Button("生成整卷质检接触印相") { s.generateQCContactSheet() }
           }
           Spacer()
         }.padding(.horizontal, 16).padding(.top, 8).disabled(s.selected == nil || s.busy)
@@ -75,6 +104,13 @@ struct WorkbenchInspector: View {
           Text($0).tag($0)
         }
       }
+      Picker("自动裁剪模式", selection: bindings.cropBorderMode) {
+        Text("自动判断（有/无黑边）").tag("auto")
+        Text("有黑边（片夹 / 齿孔）").tag("dark_holder")
+        Text("无黑边（纯亮片基）").tag("bright_base")
+        Text("120 中画幅（双层去边）").tag("medium_120")
+        Text("正冲反转片（暗片夹）").tag("positive_slide")
+      }
       Button(s.selectionTool == "crop" ? "完成裁剪" : "编辑裁剪框") {
         s.selectionTool = s.selectionTool == "crop" ? "" : "crop"
       }
@@ -113,7 +149,7 @@ struct WorkbenchInspector: View {
       CurveEditor(
         value: Binding(get: { s.params[curveChannel] }, set: { s.setParam(curveChannel, $0) }),
         channel: curveChannel
-      ).frame(height: 240).help("点击添加控制点，拖动调整；双击删除控制点")
+      ).frame(height: 240).help("点击添加控制点，拖动任意点（含黑白端点可左右拖动）；双击删除控制点或重置端点")
       Button("重置当前曲线") { s.setParam(curveChannel, .null) }
     }
     DevelopPanel("颜色混合 · HSL", id: "hsl") {

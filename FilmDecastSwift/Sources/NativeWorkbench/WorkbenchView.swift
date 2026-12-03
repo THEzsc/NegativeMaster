@@ -15,7 +15,7 @@ struct WorkbenchView: View {
         if s.workspace == .develop && s.filmstripBottom {
           PhotoBrowser(horizontal: true).frame(height: 150)
         }
-        if s.workspace != .archive { WorkbenchStatusBar() }
+        if s.workspace != .archive && s.workspace != .capture { WorkbenchStatusBar() }
       }
       .navigationTitle(
         s.workspace == .develop ? (s.currentPhoto?.name ?? "NegativeMaster") : s.workspace.rawValue
@@ -30,6 +30,7 @@ struct WorkbenchView: View {
     .sheet(isPresented: bindings.showSyncDialog) { ClassicSyncSheet().environment(s) }
     .sheet(isPresented: bindings.showDevelopExport) { ClassicExportSheet().environment(s) }
     .sheet(isPresented: bindings.showRollAutomation) { RollAutomationSheet().environment(s) }
+    .sheet(isPresented: bindings.showHDRBatch) { HDRBatchSheet().environment(s) }
     .sheet(isPresented: bindings.showTransfer) { RollTransferSheet().environment(s) }
     .sheet(isPresented: bindings.showTetherSheet) { TetherCaptureSheet().environment(s) }
     .onDrop(of: ["public.file-url"], isTargeted: nil) { providers in
@@ -103,16 +104,30 @@ struct WorkbenchView: View {
     ToolbarItem(placement: .principal) {
       Picker("工作区", selection: bindings.workspace) {
         ForEach(WorkbenchState.Workspace.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-      }.pickerStyle(.segmented).frame(width: 290)
+      }.pickerStyle(.segmented).frame(width: 348)
     }
     ToolbarItemGroup(placement: .primaryAction) {
-      Button(action: s.undo) { Label("撤销", systemImage: "arrow.uturn.backward") }.disabled(
-        !s.canUndo || s.busy || s.workspace == .archive)
-      Button(action: s.redo) { Label("重做", systemImage: "arrow.uturn.forward") }.disabled(
-        !s.canRedo || s.busy || s.workspace == .archive)
+      if s.workspace != .capture {
+        Button(action: s.undo) { Label("撤销", systemImage: "arrow.uturn.backward") }.disabled(
+          !s.canUndo || s.busy || s.workspace == .archive)
+        Button(action: s.redo) { Label("重做", systemImage: "arrow.uturn.forward") }.disabled(
+          !s.canRedo || s.busy || s.workspace == .archive)
+      }
     }
     ToolbarItemGroup(placement: .primaryAction) {
-      if s.workspace != .archive {
+      if s.workspace == .capture {
+        Button(action: s.refreshCameraStatus) {
+          Label("检测相机", systemImage: "cable.connector")
+        }.disabled(s.tetherBusy).help("检测 USB 相机并释放 macOS 占用")
+        Button {
+          if s.liveViewActive { s.stopLiveView() } else { s.startLiveView() }
+        } label: {
+          Label(s.liveViewActive ? "暂停预览" : "实时预览", systemImage: s.liveViewActive ? "pause.circle" : "video")
+        }.disabled(s.cameraModel.isEmpty || s.tetherBusy)
+        Button(action: s.autoMeterCamera) {
+          Label("自动测光", systemImage: "wand.and.stars")
+        }.disabled(s.cameraModel.isEmpty || s.tetherBusy)
+      } else if s.workspace != .archive {
         Button {
           if s.workspace == .develop { s.autoCrop() } else { s.frameView = false }
         } label: {
@@ -120,9 +135,9 @@ struct WorkbenchView: View {
                 systemImage: s.workspace == .develop ? "crop.rotate" : "rectangle.split.3x3")
         }.disabled(s.workspace == .develop && (s.preview == nil || s.busy))
         if s.workspace == .develop {
-          Button(action: s.presentTetherSheet) {
-            Label("双曝光翻拍", systemImage: "camera.aperture")
-          }.help("USB 直控相机双曝光包围翻拍，或合并两张包围 RAW 为 32-bit 线性 HDR 底片")
+          Button { s.workspace = .capture } label: {
+            Label("联机拍摄", systemImage: "camera.aperture")
+          }.help("进入顶部「拍摄」工作区（实时取景、写卡/写电脑、HDR 与 JSR 多重像素转换）")
             .disabled(!s.ready || s.busy)
           NegativeHoldButton(state: s).frame(width: 34, height: 28)
         } else {
@@ -133,7 +148,11 @@ struct WorkbenchView: View {
     }
     ToolbarItem(placement: .primaryAction) {
       if s.workspace == .archive { ArchiveBackupButton(a: s.archive) }
-      else if s.workspace == .develop {
+      else if s.workspace == .capture {
+        Button(action: s.capturePro) {
+          Label("拍摄", systemImage: "camera.shutter.button.fill")
+        }.disabled(s.cameraModel.isEmpty || s.tetherBusy).help(s.captureModeSummary)
+      } else if s.workspace == .develop {
         Menu {
           Button("导出设置…") { s.showDevelopExport = true }.disabled(s.preview == nil)
           Button("整卷导出…") { s.presentRollExport() }

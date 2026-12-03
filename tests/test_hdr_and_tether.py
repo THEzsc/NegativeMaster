@@ -112,21 +112,23 @@ class HDRAndTetherTests(unittest.TestCase):
 
         def fake_gphoto(args, port=None, timeout=30, gphoto2_bin=None):
             calls.append(list(args))
-            if args[0] == "--capture-image-and-download":
-                fn = args[args.index("--filename") + 1].replace(".%C", ".tif")
-                is_over = "_over" in fn
-                arr = np.clip(true_lin * (8.0 if is_over else 1.0), 1e-5, 1.0)
-                tifffile.imwrite(fn, (arr * 65535.0).astype(np.uint16), photometric="rgb")
+            if "--capture-image-and-download" in args:
+                pattern = args[args.index("--filename") + 1]
+                fn1 = pattern.replace("%n", "1").replace(".%C", ".tif")
+                fn2 = pattern.replace("%n", "2").replace(".%C", ".tif")
+                tifffile.imwrite(fn1, (np.clip(true_lin, 1e-5, 1.0) * 65535.0).astype(np.uint16), photometric="rgb")
+                tifffile.imwrite(fn2, (np.clip(true_lin * 8.0, 1e-5, 1.0) * 65535.0).astype(np.uint16), photometric="rgb")
             return subprocess.CompletedProcess(["gphoto2"] + args, 0, stdout="", stderr="")
 
         fake_status = dict(
-            ok=True, gphoto2_available=True, model="Sony ILCE-7M4", port="usb:001,004",
-            shutter_key="shutterspeed", shutter="1/60",
+            ok=True, gphoto2_available=True, model="Sony ILCE-7RM3A (PC Control)", port="usb:000,001",
+            shutter_key="/main/capturesettings/shutterspeed", shutter="1/60",
             shutter_choices=["1/250", "1/125", "1/60", "1/30", "1/15", "1/8", "1/4"],
-            iso="100", aperture="f/8",
+            iso="100", aperture="f/8", warnings=[],
         )
         with tempfile.TemporaryDirectory() as folder:
             with patch.object(camera_tether, "get_camera_status", return_value=fake_status), \
+                 patch.object(camera_tether, "release_macos_ptp"), \
                  patch.object(camera_tether, "_run_gphoto", side_effect=fake_gphoto):
                 res = camera_tether.capture_dual_bracket(
                     folder, prefix="Roll01", delta_ev=3.0, settle_sec=0.01, auto_merge=True, align=False
@@ -134,9 +136,234 @@ class HDRAndTetherTests(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["base_shutter"], "1/60")
             self.assertEqual(res["over_shutter"], "1/8")
+            self.assertTrue(Path(res["normal_path"]).is_file())
+            self.assertTrue(Path(res["over_path"]).is_file())
             self.assertTrue(Path(res["merged_path"]).is_file())
-            # Verify final call restored original 1/60 shutter speed
-            self.assertEqual(calls[-1], ["--set-config-value", "shutterspeed=1/60"])
+            # Single uninterrupted session that switches to 1/8 and restores 1/60
+            self.assertEqual(len(calls), 1)
+            self.assertIn("/main/capturesettings/shutterspeed=1/8", calls[0])
+            self.assertEqual(calls[0][-3:-1], ["--set-config-value", "/main/capturesettings/shutterspeed=1/60"])
+
+    def test_capture_pro_four_mode_matrix_and_liveview_ettr(self):
+        import io
+        from PIL import Image
+        import pixel_shift
+
+        # 1) Live View histogram, ETTR math & 32x24 stillness fingerprint
+        import base64
+        buf = io.BytesIO()
+        dark_img = np.full((120, 180, 3), 110, dtype=np.uint8)
+        Image.fromarray(dark_img).save(buf, format="JPEG")
+        an = camera_tether.analyze_liveview_jpeg(buf.getvalue(), target_p98=0.86)
+        self.assertEqual(len(an["histogram"]["r"]), 256)
+        self.assertGreater(an["metrics"]["ev_offset_to_ettr"], 1.0)
+        grid_a = base64.b64decode(an["roi_grid_b64"])
+        self.assertEqual(len(grid_a), 32 * 24)
+
+        buf2 = io.BytesIO()
+        bright_img = np.full((120, 180, 3), 190, dtype=np.uint8)
+        Image.fromarray(bright_img).save(buf2, format="JPEG")
+        an2 = camera_tether.analyze_liveview_jpeg(buf2.getvalue(), target_p98=0.86)
+        grid_b = base64.b64decode(an2["roi_grid_b64"])
+        mean_diff = sum(abs(x - y) for x, y in zip(grid_a, grid_b)) / len(grid_a)
+        self.assertGreater(mean_diff, 60.0)
+
+        # 2) Card-only single capture sends card+sdram and trigger-capture without download
+        fake_status = dict(
+            ok=True, gphoto2_available=True, model="Sony ILCE-7RM3A (PC Control)", port="usb:000,001",
+            shutter_key="/main/capturesettings/shutterspeed", shutter="1/60",
+            shutter_choices=["1/250", "1/125", "1/60", "1/30", "1/15", "1/8", "1/4"],
+            iso="100", iso_choices=["100", "200"], aperture="f/0", exp_program="M",
+            capture_target="card+sdram", capture_target_choices=["sdram", "card+sdram"],
+            pixel_shift_supported=True, pixel_shift_mode=False, pixel_shift_number=4,
+            warnings=[],
+        )
+        calls = []
+        true_lin = _make_high_dr_negative(64, 96)
+
+        def fake_gp(args, port=None, timeout=30, gphoto2_bin=None):
+            calls.append(list(args))
+            if "--filename" in args:
+                pattern = args[args.index("--filename") + 1]
+                # Emit 4 frames for pixel shift trigger, or 1 for single
+                count = 4 if "_ps" in pattern else 1
+                scale = 8.0 if "_over_" in pattern else 1.0
+                for k in range(1, count + 1):
+                    fn = pattern.replace("%n", str(k)).replace(".%C", ".tif")
+                    tifffile.imwrite(fn, (np.clip(true_lin * scale, 1e-5, 1.0) * 65535.0).astype(np.uint16), photometric="rgb")
+            return subprocess.CompletedProcess(["gphoto2"] + args, 0, stdout="", stderr="")
+
+        def fake_ps_merge(raw_paths, out_path, engine="jsr", work_dir=None, write_sidecar=True):
+            # Write a valid 16-bit LINEAR_RAW DNG so rawpy/decast.load_image decodes it end-to-end
+            arr = tifffile.imread(str(raw_paths[0]))
+            h_i, w_i = arr.shape[:2]
+            mat = (10000, 10000, 0, 10000, 0, 10000, 0, 10000, 10000, 10000, 0, 10000, 0, 10000, 0, 10000, 10000, 10000)
+            tags = [
+                (271, "s", 0, "SONY", False), (272, "s", 0, "ILCE-7RM3A", False), (274, "H", 1, 1, False),
+                (50706, "B", 4, (1, 4, 0, 0), False), (50707, "B", 4, (1, 1, 0, 0), False),
+                (50714, "H", 1, 0, False), (50717, "I", 1, 65535, False),
+                (50719, "I", 2, (0, 0), False), (50720, "I", 2, (w_i, h_i), False),
+                (50721, "2i", 9, mat, False), (50728, "2I", 3, (10000, 10000, 10000, 10000, 10000, 10000), False),
+                (50778, "H", 1, 21, False), (50829, "I", 4, (0, 0, h_i, w_i), False),
+            ]
+            tifffile.imwrite(str(out_path), arr, photometric="LINEAR_RAW", planarconfig="CONTIG", metadata=None, extratags=tags)
+            return dict(ok=True, out=str(out_path), engine=engine, engine_label=f"Mock {engine}", width=w_i, height=h_i, input_count=4)
+
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(camera_tether, "get_camera_status", return_value=fake_status), \
+                 patch.object(camera_tether, "release_macos_ptp"), \
+                 patch.object(camera_tether, "_run_gphoto", side_effect=fake_gp), \
+                 patch.object(pixel_shift, "merge_pixel_shift", side_effect=fake_ps_merge):
+                # Mode A: Card-only single shot
+                r_card = camera_tether.capture_pro(folder, save_target="card", hdr_enabled=False, pixel_shift_enabled=False)
+                self.assertEqual(r_card["mode"], "single_card")
+                self.assertIn("/main/settings/capturetarget=card+sdram", calls[-1])
+                self.assertIn("/main/other/d239=0", calls[-1])
+
+                # Mode B: Pixel Shift + HDR simultaneously (2x4 frames -> JSR -> 32-bit HDR TIFF)
+                r_both = camera_tether.capture_pro(
+                    folder, prefix="Ult", save_target="pc",
+                    hdr_enabled=True, pixel_shift_enabled=True, pixel_shift_engine="jsr",
+                    delta_ev=3.0, settle_sec=0.01, align=False,
+                )
+                self.assertEqual(r_both["mode"], "pixel_shift_hdr")
+                self.assertEqual(len(r_both["raw_paths"]), 8)
+                self.assertTrue(Path(r_both["primary_path"]).is_file())
+                self.assertIn("/main/settings/capturetarget=sdram", calls[-3])
+                self.assertIn("/main/other/d239=1", calls[-3])
+                self.assertIn("/main/capturesettings/shutterspeed=1/8", calls[-2])
+                self.assertIn("/main/capturesettings/shutterspeed=1/60", calls[-1])
+
+    def test_in_session_card_only_dual_exposure_zero_download(self):
+        sess = camera_tether._LiveSession()
+        sent = []
+        sess._status_cache = dict(
+            ok=True, gphoto2_available=True, model="Sony ILCE-7RM3A", port="usb:000,001",
+            shutter_key="/main/capturesettings/shutterspeed", shutter="1/125",
+            shutter_choices=["1/250", "1/125", "1/60", "1/30", "1/15", "1/8"],
+            iso="100", iso_choices=["100"], aperture="f/0", exp_program="M",
+            capture_target="card+sdram", capture_target_choices=["sdram", "card+sdram"],
+            pixel_shift_supported=True, pixel_shift_mode=False, pixel_shift_number=4,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(sess, "_ensure_unlocked"), \
+                 patch.object(sess, "_send_and_wait", side_effect=lambda cmd, timeout=8.0: (sent.append(cmd), ["/> "])[1]):
+                r = sess.capture_in_session(
+                    td, save_target="card", hdr_enabled=True, hdr_method="sw_2shot", pixel_shift_enabled=False,
+                    delta_ev=3.0, settle_sec=0.2, auto_process=False,
+                )
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "hdr_card")
+        self.assertEqual(r["base_shutter"], "1/125")
+        self.assertEqual(r["over_shutter"], "1/15")
+        self.assertEqual(r["raw_paths"], [])
+        self.assertEqual(sum(1 for c in sent if c == "trigger-capture"), 2)
+        self.assertFalse(any("download" in c for c in sent))
+        self.assertEqual(sent[-1], "set-config-value /main/capturesettings/shutterspeed=1/125")
+
+    def test_in_session_hw_brk3_card_only_and_three_frame_merge(self):
+        sess = camera_tether._LiveSession()
+        sent = []
+        sess._status_cache = dict(
+            ok=True, gphoto2_available=True, model="Sony ILCE-7RM3A", port="usb:000,001",
+            shutter_key="/main/capturesettings/shutterspeed", shutter="1/125",
+            shutter_choices=["1/250", "1/125", "1/60", "1/30", "1/15", "1/8"],
+            iso="100", iso_choices=["100"], aperture="f/0", exp_program="M",
+            capture_target="card+sdram", capture_target_choices=["sdram", "card+sdram"],
+            capture_mode="Single Shot",
+            capture_mode_choices=["Single Shot", "Bracketing C 3.0 Steps 3 Pictures"],
+            pixel_shift_supported=True, pixel_shift_mode=False, pixel_shift_number=4,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(sess, "_ensure_unlocked"), \
+                 patch.object(camera_tether.time, "sleep") as mock_sleep, \
+                 patch.object(sess, "_send_and_wait", side_effect=lambda cmd, timeout=8.0: (sent.append(cmd), ["/> "])[1]):
+                r = sess.capture_in_session(
+                    td, save_target="card", hdr_enabled=True, hdr_method="hw_brk3", pixel_shift_enabled=False,
+                    delta_ev=3.0, settle_sec=0.15, brk_hold_margin=0.36, auto_process=False,
+                )
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "hdr_brk3_card")
+        self.assertAlmostEqual(r["actual_ev"], 3.0, places=2)
+        self.assertEqual(r["raw_paths"], [])
+        self.assertIn("set-config-value /main/capturesettings/capturemode=Bracketing C 3.0 Steps 3 Pictures", sent)
+        self.assertIn("set-config /main/actions/bulb=1", sent)
+        self.assertIn("set-config /main/actions/bulb=0", sent)
+        self.assertLess(sent.index("set-config /main/actions/bulb=1"), sent.index("set-config /main/actions/bulb=0"))
+        self.assertFalse(any("download" in c for c in sent))
+        self.assertFalse(any(c.startswith("wait-event") for c in sent))
+        self.assertTrue(mock_sleep.called)
+
+        # Safety: bulb=0 must still be released if an exception happens mid-burst during hold
+        sent_err = []
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(sess, "_ensure_unlocked"), \
+                 patch.object(camera_tether.time, "sleep", side_effect=RuntimeError("simulated mid-burst interruption")), \
+                 patch.object(sess, "_send_and_wait", side_effect=lambda cmd, timeout=8.0: (sent_err.append(cmd), ["/> "])[1]):
+                with self.assertRaises(RuntimeError):
+                    sess.capture_in_session(
+                        td, save_target="card", hdr_enabled=True, hdr_method="hw_brk3",
+                        delta_ev=3.0, settle_sec=0.15, brk_hold_margin=0.36, auto_process=False,
+                    )
+        self.assertIn("set-config /main/actions/bulb=0", sent_err)
+
+        # 3-frame simultaneous HDR fusion (-3 / 0 / +3 EV -> 6 EV span, including >50% clipped mid/bright)
+        true_lin = _make_high_dr_negative(128, 160)
+        with tempfile.TemporaryDirectory() as td:
+            p_dark = Path(td) / "brk_1.tif"
+            p_mid = Path(td) / "brk_2.tif"
+            p_bright = Path(td) / "brk_3.tif"
+            out_tif = Path(td) / "brk_hdr.tif"
+            tifffile.imwrite(p_dark, (np.clip(true_lin * 0.125, 1e-5, 1.0) * 65535.0).astype(np.uint16), photometric="rgb")
+            tifffile.imwrite(p_mid, (np.clip(true_lin, 1e-5, 1.0) * 65535.0).astype(np.uint16), photometric="rgb")
+            tifffile.imwrite(p_bright, (np.clip(true_lin * 8.0, 1e-5, 1.0) * 65535.0).astype(np.uint16), photometric="rgb")
+            stats = hdr_merge.merge_multi_exposure_files(
+                [p_bright, p_dark, p_mid], out_tif, align=False, input_gamma="linear", compress=True, mode="bw"
+            )
+            self.assertTrue(out_tif.is_file())
+            self.assertEqual(stats["input_count"], 3)
+            self.assertAlmostEqual(stats["measured_ev"], 6.0, delta=0.25)
+            loaded = tifffile.imread(out_tif)
+            self.assertEqual(loaded.dtype, np.float32)
+            sc_data = gui._xml_to_data(Path(gui.sidecar_path(str(out_tif))).read_text())
+            self.assertEqual(sc_data["P"]["input_gamma"], "linear")
+            self.assertEqual(sc_data["P"]["mode"], "bw")
+
+        # Equal-exposure noise averaging stack (0 EV delta, no artificial 1.05x bias)
+        rng = np.random.default_rng(11)
+        eq_a = np.clip(true_lin + rng.normal(0.0, 0.01, true_lin.shape), 1e-5, 1.0).astype(np.float32)
+        eq_b = np.clip(true_lin + rng.normal(0.0, 0.01, true_lin.shape), 1e-5, 1.0).astype(np.float32)
+        eq_merged, eq_stats = hdr_merge.fuse_linear_stack([eq_a, eq_b], align=False)
+        self.assertAlmostEqual(eq_stats["measured_ev"], 0.0, delta=0.05)
+        self.assertLess(
+            float(np.sqrt(np.mean((eq_merged - true_lin) ** 2))),
+            float(np.sqrt(np.mean((eq_a - true_lin) ** 2))) * 0.8,
+        )
+
+    def test_fusion_handles_glare_color_negative_and_dark_lowkey_fallback(self):
+        # 1) Veiling-glare rejection: +3 EV with local +45% additive glare near seam must not leave step error
+        true_lin = _make_high_dr_negative(160, 200)
+        dark = np.clip(true_lin * 0.125, 1e-5, 1.0).astype(np.float32)
+        mid = np.clip(true_lin, 1e-5, 1.0).astype(np.float32)
+        bright = np.clip(true_lin * 8.0, 1e-5, 1.0).astype(np.float32)
+        # Inject strong localized veiling glare in bright frame on upper half where mid is already clean (~0.05..0.10)
+        h_g = mid.shape[0]
+        glare_zone = (mid[..., 1] > 0.05) & (mid[..., 1] < 0.10)
+        glare_zone[h_g // 3 :, :] = False
+        bright_glare = bright.copy()
+        bright_glare[glare_zone] = np.clip(bright_glare[glare_zone] * 1.45, 1e-5, 1.0)
+        merged, st = hdr_merge.fuse_linear_stack([dark, mid, bright_glare], align=False)
+        self.assertAlmostEqual(st["measured_ev"], 6.0, delta=0.25)
+        # In the glare zone, merged must stay close to true_lin * 0.125 (rejecting the +45% glare bump)
+        rel_err = float(np.median(np.abs(merged[glare_zone] - dark[glare_zone]) / np.maximum(dark[glare_zone], 1e-4)))
+        self.assertLess(rel_err, 0.08)
+
+        # 2) Dark low-key fallback (no pixels in [0.30, 0.80] seam band)
+        low_base = np.clip(true_lin * 0.04, 1e-5, 1.0).astype(np.float32)
+        low_over = np.clip(true_lin * 0.24, 1e-5, 1.0).astype(np.float32)  # exact 6x = 2.585 EV
+        low_merged, low_st = hdr_merge.fuse_linear_stack([low_base, low_over], align=False)
+        self.assertAlmostEqual(low_st["measured_ev"], np.log2(6.0), delta=0.15)
+        self.assertTrue(np.isfinite(low_merged).all())
 
 
 if __name__ == "__main__":

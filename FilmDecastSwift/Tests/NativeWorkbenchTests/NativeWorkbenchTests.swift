@@ -764,19 +764,108 @@ final class NativeWorkbenchTests: XCTestCase {
     }
     let grayImg = VectorscopeRenderer.render(rgba: gray, width: w, height: h)
     let redImg = VectorscopeRenderer.render(rgba: red, width: w, height: h)
-    XCTAssertEqual(grayImg?.width, VectorscopeRenderer.gridSize)
-    XCTAssertEqual(redImg?.height, VectorscopeRenderer.gridSize)
-    // Verify alpha concentration: gray is near center (80,80), red is in upper-left quadrant (x<80, y<40)
+    let n = VectorscopeRenderer.gridSize
+    let mid = n / 2
+    XCTAssertEqual(grayImg?.width, n)
+    XCTAssertEqual(redImg?.height, n)
     func alphaAt(_ img: CGImage, x: Int, y: Int) -> UInt8 {
       guard let data = img.dataProvider?.data as Data? else { return 0 }
       return data[(y * img.width + x) * 4 + 3]
     }
-    XCTAssertGreaterThan(alphaAt(grayImg!, x: 80, y: 80), 100)
+    // Neutral gray lands at exact center; outer corner stays empty
+    XCTAssertGreaterThan(alphaAt(grayImg!, x: mid, y: mid), 100)
     XCTAssertEqual(alphaAt(grayImg!, x: 20, y: 20), 0)
-    // Red has Cb < 0 (x < 80) and Cr > 0 (y < 80)
+    // Pure red lands in upper-left quadrant (angle 103 deg: x < mid, y < mid)
     var upperLeftSum = 0
-    for y in 0..<60 { for x in 40..<80 { upperLeftSum += Int(alphaAt(redImg!, x: x, y: y)) } }
+    for y in 0..<(mid - 20) { for x in (mid / 2)..<mid { upperLeftSum += Int(alphaAt(redImg!, x: x, y: y)) } }
     XCTAssertGreaterThan(upperLeftSum, 100)
+    // Verify all 6 color targets are strictly uniform: equal 0.75 radius and exact 60 deg spacing
+    let targets = VectorscopeRenderer.targets
+    XCTAssertEqual(targets.count, 6)
+    for (idx, t) in targets.enumerated() {
+      XCTAssertEqual(hypot(t.u, t.v), 0.75, accuracy: 1e-6)
+      let next = targets[(idx + 1) % 6]
+      var diff = t.angleDeg - next.angleDeg
+      if diff < 0 { diff += 360.0 }
+      XCTAssertEqual(diff, 60.0, accuracy: 1e-6)
+    }
+  }
+
+  func testCurveEditorEndpointsCanMoveHorizontallyWithoutCrossing() {
+    let base: [[Double]] = [[0, 0], [1, 1]]
+    // Top-right white endpoint can drag left along top edge (white-point clip / channel gain)
+    let topLeft = CurveEditor.clampPoint([0.72, 1.0], at: 1, in: base)
+    XCTAssertEqual(topLeft[0], 0.72, accuracy: 1e-6)
+    XCTAssertEqual(topLeft[1], 1.0, accuracy: 1e-6)
+    // Bottom-left black endpoint can drag right along bottom edge (black-point clip)
+    let botRight = CurveEditor.clampPoint([0.25, 0.0], at: 0, in: base)
+    XCTAssertEqual(botRight[0], 0.25, accuracy: 1e-6)
+    XCTAssertEqual(botRight[1], 0.0, accuracy: 1e-6)
+    // Endpoints never cross neighboring interior control points
+    let three: [[Double]] = [[0.1, 0.0], [0.5, 0.55], [0.9, 1.0]]
+    let clampedTop = CurveEditor.clampPoint([0.3, 1.0], at: 2, in: three)
+    XCTAssertEqual(clampedTop[0], 0.51, accuracy: 1e-6)
+    let clampedBot = CurveEditor.clampPoint([0.7, 0.0], at: 0, in: three)
+    XCTAssertEqual(clampedBot[0], 0.49, accuracy: 1e-6)
+  }
+
+  func testAutoShootEngineTriggersAfterStillDurationAndPreventsDoubleShots() {
+    var engine = AutoShootEngine()
+    let frame1 = [UInt8](repeating: 80, count: 768)
+    let frame1Noisy = [UInt8](repeating: 81, count: 768)
+    let frameMoving = [UInt8](repeating: 140, count: 768)
+    let frame2 = [UInt8](repeating: 175, count: 768)
+    let frame2Nudge = [UInt8](repeating: 185, count: 768)
+    let sens: AutoShootSensitivity = .normal
+
+    engine.start(shootCurrentFirst: true)
+    // First frame seeds baseline and starts stabilizing
+    var r = engine.ingest(grid: frame1, now: 10.0, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertFalse(r.shouldTrigger)
+    if case .stabilizing = r.phase {} else { XCTFail("expected stabilizing, got \(r.phase)") }
+
+    // 0.5s still: not yet triggered
+    r = engine.ingest(grid: frame1Noisy, now: 10.5, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertFalse(r.shouldTrigger)
+    // 0.85s still: triggers shot #1!
+    r = engine.ingest(grid: frame1, now: 10.85, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertTrue(r.shouldTrigger)
+    XCTAssertEqual(r.phase, .shooting)
+
+    // Complete shot #1 -> waitingForMove; identical frames must NEVER double-trigger
+    engine.markShotCompleted(succeeded: true)
+    for t in [11.5, 12.0, 13.0, 14.0] {
+      r = engine.ingest(grid: frame1Noisy, now: t, stillDuration: 0.8, sensitivity: sens)
+      XCTAssertFalse(r.shouldTrigger)
+      XCTAssertEqual(r.phase, .waitingForMove)
+    }
+
+    // Small single-frame bump returning to identical frame1 must NOT trigger
+    let tinyBump = [UInt8](repeating: 86, count: 768)
+    r = engine.ingest(grid: tinyBump, now: 14.5, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertEqual(r.phase, .moving)
+    r = engine.ingest(grid: frame1, now: 14.7, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertEqual(r.phase, .moving) // frameDiff=6 still > stillThreshold
+    r = engine.ingest(grid: frame1, now: 14.9, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertEqual(r.phase, .waitingForMove) // settled back on same frame -> disarmed
+
+    // Slide film to frame2 -> moving -> stabilizing -> nudge mid-countdown cancels -> hold still triggers shot #2!
+    r = engine.ingest(grid: frameMoving, now: 15.2, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertEqual(r.phase, .moving)
+    r = engine.ingest(grid: frame2, now: 15.4, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertEqual(r.phase, .moving)
+    r = engine.ingest(grid: frame2, now: 15.6, stillDuration: 0.8, sensitivity: sens)
+    if case .stabilizing = r.phase {} else { XCTFail("expected stabilizing on frame2, got \(r.phase)") }
+    // Mid-countdown nudge cancels back to moving
+    r = engine.ingest(grid: frame2Nudge, now: 16.0, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertFalse(r.shouldTrigger)
+    XCTAssertEqual(r.phase, .moving)
+    // Settle on frame2Nudge and hold for 0.8s -> triggers shot #2!
+    r = engine.ingest(grid: frame2Nudge, now: 16.2, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertFalse(r.shouldTrigger)
+    r = engine.ingest(grid: frame2Nudge, now: 17.05, stillDuration: 0.8, sensitivity: sens)
+    XCTAssertTrue(r.shouldTrigger)
+    XCTAssertEqual(r.phase, .shooting)
   }
 
 }

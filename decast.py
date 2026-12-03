@@ -964,28 +964,1003 @@ def _detect_outer_edge(a, soft=False):
                 method='soft-border' if soft else 'contrast-edge')
 
 
-def detect_film_frame(lin_oriented):
-    """Detect four physical borders independently; never invent a fallback crop.
+def _sprocket_row_mask(lum):
+    """Identify rows containing periodic 35mm sprocket-hole pulses (bright light-box holes
+    alternating horizontally with darker film base or black holder).
 
-    rect is an axis-aligned rectangle inside the detected lines. Unknown sides
-    keep their full extent. The original detect_film_rect API wraps this result.
+    Works regardless of whether the surrounding film base is black (0.04), orange C-41
+    (0.40-0.65), or translucent B&W (0.50-0.80).
     """
+    rows, n_ts = lum.shape
+    if rows < 3 or n_ts < 24:
+        return np.zeros(rows, dtype=bool)
+    sm = (lum[:, :-2] + lum[:, 1:-1] + lum[:, 2:]) / 3.0
+    n_cols = sm.shape[1]
+    r15 = np.percentile(sm, 15, axis=1)
+    r90 = np.percentile(sm, 90, axis=1)
+    # Bare light-box sprocket holes peak near pure white (>= 0.88) even on mid-bright orange/B&W base,
+    # or show huge dark-to-bright contrast (>= 0.45) when partially shadowed by a dark holder.
+    cand = ((r90 >= 0.88) & ((r90 - r15) >= 0.18)) | ((r90 >= 0.72) & ((r90 - r15) >= 0.45))
+    out = np.zeros(rows, dtype=bool)
+    max_hole_w = max(8, n_cols // 5)
+    min_span = int(n_cols * 0.40)
+    for y in np.flatnonzero(cand):
+        # Punched 35mm sprocket holes have sharp step walls (p95 |diff| >= 0.11);
+        # smooth undulating scene gradients/waves stay below ~0.04.
+        if float(np.percentile(np.abs(np.diff(lum[y])), 95)) < 0.075:
+            continue
+        row = sm[y]
+        lo = float(r15[y])
+        hi = float(r90[y])
+        mask = row > (lo + 0.52 * (hi - lo))
+        duty = float(mask.mean())
+        if duty < 0.08 or duty > 0.80:
+            continue
+        diff = np.diff(np.pad(mask.astype(np.int8), (1, 1)))
+        starts = np.flatnonzero(diff == 1)
+        ends = np.flatnonzero(diff == -1)
+        valid_s = []
+        valid_e = []
+        for s, e in zip(starts, ends):
+            w_run = int(e - s)
+            if 2 <= w_run <= max_hole_w and float(row[s:e].mean()) >= lo + 0.18:
+                valid_s.append(int(s))
+                valid_e.append(int(e))
+        if len(valid_s) >= 4 and (valid_e[-1] - valid_s[0]) >= min_span:
+            out[y] = True
+    return out
+
+
+def _detect_sprocket_band(view):
+    """Detect a 35mm sprocket-hole band along the outer edge (even when preceded by a
+    10-24px defocused dark-holder shadow or set in mid-bright orange/gray film base)."""
+    h, w = view.shape[:2]
+    ts = np.linspace(w * 0.05, w * 0.95 - 1, min(200, max(24, w - 2))).astype(int)
+    center = (w - 1) / 2.0
+    tx = ts - center
+    limit = max(12, int(h * 0.20))
+    tail_len = max(72, int(h * 0.16))
+    sample_h = min(h - 2, limit + tail_len)
+    if sample_h <= 16:
+        return None
+    lum = view[:sample_h, ts].mean(axis=2)
+    is_spr = _sprocket_row_mask(lum)
+
+    start_cap = min(limit - 4, max(24, int(h * 0.06)))
+    y0 = None
+    for y in range(0, max(1, start_cap)):
+        if is_spr[y] and int(is_spr[y:min(limit, y + 10)].sum()) >= 3:
+            y0 = y
+            break
+    if y0 is None:
+        return None
+
+    # Walk through the sprocket band until periodic pulses stop cleanly
+    end_y = None
+    y = y0 + 2
+    while y < limit:
+        if not is_spr[y] and int(is_spr[y:min(sample_h, y + 7)].sum()) <= 1:
+            tail = is_spr[min(sample_h, y + 4):min(sample_h, y + 4 + tail_len)]
+            if len(tail) >= min(28, tail_len // 2) and float(tail.mean()) < 0.15:
+                end_y = y
+                break
+        y += 1
+    if end_y is None or end_y < 3:
+        return None
+
+    # Refine line angle using per-column drop out of the bright sprocket holes near end_y
+    col_end = np.full(len(ts), float(end_y), dtype=np.float64)
+    good = np.zeros(len(ts), dtype=bool)
+    y_lo = max(1, end_y - 7)
+    y_hi = min(sample_h - 1, end_y + 7)
+    for c in range(len(ts)):
+        seg = lum[y_lo:y_hi, c]
+        if float(seg.max() - seg.min()) > 0.18:
+            g = np.abs(np.diff(seg))
+            col_end[c] = float(int(np.argmax(g)) + y_lo)
+            good[c] = True
+    slope, offset, residual = 0.0, float(end_y), 1.5
+    if int(good.sum()) >= max(16, len(ts) // 5):
+        s_fit, o_fit = np.polyfit(tx[good], col_end[good], 1)
+        if abs(s_fit) <= np.tan(np.radians(8.0)):
+            res_arr = np.abs(col_end[good] - (o_fit + s_fit * tx[good]))
+            inliers = res_arr <= 3.0
+            if int(inliers.sum()) >= max(12, len(ts) // 6):
+                slope, offset = np.polyfit(tx[good][inliers], col_end[good][inliers], 1)
+                offset = max(offset, float(end_y))
+                residual = float(np.percentile(np.abs(col_end[good][inliers] - (offset + slope * tx[good][inliers])), 95))
+    return dict(offset=float(offset), slope=float(slope), residual=float(residual),
+                confidence=0.54, center=center, method="dark-sprocket")
+
+
+def _classify_scan_border(a):
+    """Classify camera-scanned film framing into 'dark_holder', 'bright_base', or 'none'.
+
+    Measures the outermost thin band on all four sides:
+    - dark_holder: opaque film holder / black mask (very dark band, defocused dark ramp,
+      or a genuine outer 35mm sprocket-hole band that terminates cleanly).
+    - bright_base: no black holder; bare high-transmittance film base / rebate
+      surrounding the negative frame.
+    - none: appears already full-frame / tight-cropped with no clear physical border.
+    """
+    views = {
+        "top": a,
+        "bottom": a[::-1],
+        "left": a.transpose(1, 0, 2),
+        "right": a[:, ::-1].transpose(1, 0, 2),
+    }
+    dark_sides = []
+    bright_sides = []
+    side_info = {}
+    for name, view in views.items():
+        vh, vw = view.shape[:2]
+        d_out = max(3, min(14, int(vh * 0.015)))
+        s = view[:d_out, vw // 10:9 * vw // 10]
+        lum = s.mean(axis=2)
+        p15, p40, med, p85, p90 = np.percentile(lum, [15, 40, 50, 85, 90])
+        iqr = float(np.max(np.percentile(s, 75, axis=(0, 1)) - np.percentile(s, 25, axis=(0, 1))))
+        upper_spread = float(p90 - p40)
+
+        # Quick check for outer sprocket-hole band (including orange/translucent film base)
+        is_sprocket = False
+        if (p90 >= 0.88 and (p90 - p15) >= 0.18) or (p90 >= 0.72 and (p90 - p15) >= 0.45):
+            if _detect_sprocket_band(view) is not None:
+                is_sprocket = True
+
+        edge2 = view[:2, vw // 10:9 * vw // 10]
+        edge2_lum = edge2.mean(axis=2)
+        edge2_med = float(np.median(edge2_lum))
+        edge2_p85 = float(np.percentile(edge2_lum, 85))
+        edge2_iqr = float(np.max(np.percentile(edge2, 75, axis=(0, 1)) - np.percentile(edge2, 25, axis=(0, 1))))
+        in_row = view[min(vh - 1, max(8, d_out * 2)), vw // 10:9 * vw // 10].mean(axis=1)
+        is_dark_ramp_start = (
+            edge2_med < 0.26
+            and edge2_p85 < 0.45
+            and edge2_iqr < 0.24
+            and float(np.median(in_row)) > edge2_med + 0.10
+        )
+        is_soft_ramp_start = (
+            edge2_med < 0.52
+            and edge2_p85 < 0.65
+            and edge2_iqr < 0.26
+            and float(np.median(in_row)) > edge2_med + 0.24
+        )
+        is_dark = (med < 0.24 and p85 < 0.45) or is_sprocket or is_dark_ramp_start
+        # Allow dark film-edge lettering on bright rebate (upper_spread stays tight even if p15 dips)
+        is_bright = (not is_dark) and (med > 0.72 and (iqr < 0.22 or upper_spread < 0.14))
+        if is_dark:
+            dark_sides.append(name)
+        elif is_bright:
+            bright_sides.append(name)
+        side_info[name] = dict(p15=float(p15), med=float(med), p85=float(p85), iqr=iqr,
+                               upper_spread=upper_spread,
+                               dark=is_dark, sprocket=is_sprocket, bright=is_bright,
+                               ramp_start=is_dark_ramp_start, soft_ramp=is_soft_ramp_start)
+    if dark_sides:
+        border_type = "dark_holder"
+    elif bright_sides:
+        border_type = "bright_base"
+    else:
+        border_type = "none"
+    return border_type, side_info
+
+
+def _detect_sprocket_or_ramp_edge(view, allow_soft_dark_start=False):
+    """Detect dark-holder borders that fail standard 2px sharp-edge checks:
+    1) Periodic 35mm sprocket-hole bands along the edge (even preceded by dark shadow or
+       in translucent orange/gray film base).
+    2) Wide dark holders (> 8%) and macro-lens defocused dark-holder shadow ramps
+       (adaptive to low-contrast dense negatives crushed by bright sprocket holes).
+    """
+    spr_edge = _detect_sprocket_band(view)
+    if spr_edge is not None:
+        return spr_edge
+
+    h, w = view.shape[:2]
+    ts = np.linspace(w * 0.08, w * 0.92 - 1, min(160, w - 2)).astype(int)
+    center = (w - 1) / 2.0
+    tx = ts - center
+    limit = max(10, int(h * 0.28))
+    band = view[:limit, ts]  # (limit, n_ts, 3)
+    # Horizontally smoothed luminance suppresses grain when locating 50% ramp crossing
+    rad = max(2, round(w * 0.005))
+    sm_band = sum(view[:limit, np.clip(ts + i, 0, w - 1)] for i in range(-rad, rad + 1)) / (2 * rad + 1)
+    lum = sm_band.mean(axis=2)
+    med = np.percentile(lum, 50, axis=1)
+    p85 = np.percentile(lum, 85, axis=1)
+    iqr = np.max(np.percentile(band, 75, axis=1) - np.percentile(band, 25, axis=1), axis=1)
+
+    dark_val = float(np.median(med[:min(2, limit)]))
+    start_p85 = float(p85[:min(2, limit)].mean())
+    max_dark_start = 0.52 if allow_soft_dark_start else 0.26
+    max_p85 = 0.66 if allow_soft_dark_start else 0.45
+    if dark_val >= max_dark_start or start_p85 >= max_p85:
+        return None
+
+    # Measure local peak right behind the outer dark zone (handles both wide holders & ramps)
+    peak_val = float(np.max(med[2:limit]))
+    total_rise = peak_val - dark_val
+    is_soft_start = dark_val >= 0.26
+    min_rise = 0.24 if is_soft_start else 0.11
+    if total_rise < min_rise or (is_soft_start and peak_val < 0.72):
+        return None
+
+    rise_thresh = dark_val + max(0.06, 0.35 * total_rise)
+    rise_y = None
+    for y in range(2, limit - 4):
+        if med[y] >= rise_thresh:
+            rise_y = y
+            break
+    if rise_y is None:
+        return None
+
+    plat_hi = min(limit, rise_y + max(16, int(h * 0.05)))
+    ref_val = float(np.max(med[rise_y:plat_hi]))
+    if ref_val - dark_val < min_rise:
+        return None
+    target = dark_val + 0.88 * (ref_val - dark_val)
+    plateau_y = None
+    for y in range(rise_y, plat_hi):
+        if med[y] >= target and iqr[y] < 0.26:
+            plateau_y = y
+            break
+    if plateau_y is None or plateau_y < 2:
+        return None
+
+    mid_level = dark_val + 0.50 * (ref_val - dark_val)
+    pts = np.zeros(len(ts), dtype=np.float64)
+    good = np.zeros(len(ts), dtype=bool)
+    search_hi = min(limit, plateau_y + 10)
+    for c in range(len(ts)):
+        col = lum[:search_hi, c]
+        if col[0] < mid_level and col[-1] > mid_level:
+            idx_cross = int(np.argmax(col >= mid_level))
+            if idx_cross > 0:
+                pts[c] = float(idx_cross)
+                good[c] = True
+    if float(good.mean()) < 0.55:
+        return None
+    s_fit, o_mid = np.polyfit(tx[good], pts[good], 1)
+    if abs(s_fit) > np.tan(np.radians(8.0)):
+        return None
+    res_arr = np.abs(pts[good] - (o_mid + s_fit * tx[good]))
+    inliers = res_arr <= 3.2
+    if float(inliers.mean()) < 0.65:
+        return None
+    s_fit, o_mid = np.polyfit(tx[good][inliers], pts[good][inliers], 1)
+    ramp_half = max(1.0, float(plateau_y) - float(o_mid))
+    offset = float(o_mid + ramp_half)
+    residual = float(np.percentile(np.abs(pts[good][inliers] - (o_mid + s_fit * tx[good][inliers])), 95))
+    return dict(offset=offset, slope=float(s_fit), residual=residual,
+                confidence=0.78, center=center, method="dark-ramp")
+
+
+def _advance_past_dark_interior(view, edge):
+    """If an outer detected edge landed on a plastic holder bezel seam with a SOLID PITCH-BLACK
+    holder wall still immediately inside it (e.g. 645 medium-format mask), advance past the
+    black wall to the actual film aperture."""
+    h, w = view.shape[:2]
+    d0 = int(np.floor(edge["offset"]))
+    start_d = d0 + 4
+    limit = min(h - 6, int(h * 0.36))
+    if d0 < 1 or start_d + 20 >= limit:
+        return edge
+    ts = np.linspace(w * 0.08, w * 0.92 - 1, min(160, w - 2)).astype(int)
+    center = edge["center"]
+    tx = ts - center
+    slope = edge["slope"]
+    # Never advance past dark scene content (e.g. night sky / dark ceiling) behind a BRIGHT film base!
+    out_y = np.clip(np.rint(np.maximum(0.0, edge["offset"] * 0.5 + slope * tx)).astype(int), 0, h - 1)
+    if float(np.median(view[out_y, ts].mean(axis=1))) > 0.55:
+        return edge
+    depths = np.arange(0, limit - start_d)
+    ys = np.clip(np.rint((start_d + depths[:, None]) + slope * tx[None, :]).astype(int), 0, h - 1)
+    strip = view[ys, ts[None, :]]
+    lum = strip.mean(axis=2)
+    med = np.percentile(lum, 50, axis=1)
+    p85 = np.percentile(lum, 85, axis=1)
+    iqr = np.max(np.percentile(strip, 75, axis=1) - np.percentile(strip, 25, axis=1), axis=1)
+
+    # Immediate interior (12px band) must be flat opaque pitch-black holder wall
+    if float(np.median(med[:12])) >= 0.08 or float(np.median(p85[:12])) >= 0.14 or float(np.median(iqr[:12])) >= 0.06:
+        return edge
+    dark_in = float(np.median(med[:12]))
+    rise_j = None
+    for j in range(12, len(med) - 4):
+        if med[j] >= dark_in + 0.18:
+            rise_j = j
+            break
+    if rise_j is None:
+        return edge
+    plat_hi = min(len(med), rise_j + max(14, int(h * 0.04)))
+    ref_val = float(np.max(med[rise_j:plat_hi]))
+    if ref_val - dark_in < 0.24:
+        return edge
+    target = dark_in + 0.85 * (ref_val - dark_in)
+    plat_j = rise_j
+    for j in range(rise_j, plat_hi):
+        if med[j] >= target:
+            plat_j = j
+            break
+    # Fit slope through per-column 50% crossings across the black-wall exit
+    mid_level = dark_in + 0.50 * (ref_val - dark_in)
+    pts = np.zeros(len(ts), dtype=np.float64)
+    good = np.zeros(len(ts), dtype=bool)
+    lo_j = max(0, rise_j - 12)
+    hi_j = min(len(med), plat_j + 10)
+    for c in range(len(ts)):
+        col = lum[lo_j:hi_j, c]
+        if col[0] < mid_level and col[-1] > mid_level:
+            cross = int(np.argmax(col >= mid_level))
+            pts[c] = float(start_d + lo_j + cross) + slope * tx[c]
+            good[c] = True
+    new_slope, new_offset, new_res = float(slope), float(start_d + plat_j), float(edge.get("residual", 1.2))
+    if float(good.mean()) >= 0.55:
+        s_fit, o_mid = np.polyfit(tx[good], pts[good], 1)
+        if abs(s_fit) <= np.tan(np.radians(8.0)):
+            inliers = np.abs(pts[good] - (o_mid + s_fit * tx[good])) <= 3.0
+            if float(inliers.mean()) >= 0.65:
+                s_fit, o_mid = np.polyfit(tx[good][inliers], pts[good][inliers], 1)
+                new_slope = float(s_fit)
+                new_offset = float(o_mid + max(1.0, float(start_d + plat_j) - float(o_mid)))
+                new_res = float(np.percentile(np.abs(pts[good][inliers] - (o_mid + s_fit * tx[good][inliers])), 95))
+    return dict(offset=new_offset, slope=new_slope, residual=new_res,
+                confidence=float(edge["confidence"]), center=center, method="dark-ramp")
+
+
+def _advance_past_sprocket_or_ramp(view, edge):
+    """If an outer dark-holder edge stopped BEFORE a sprocket-hole band, in the MIDDLE
+    of a defocused macro shadow ramp, or on an outer plastic bezel seam, advance it cleanly."""
+    # 0) Check if an outer holder bezel seam left a solid pitch-black wall inside
+    edge = _advance_past_dark_interior(view, edge)
+
+    h, w = view.shape[:2]
+    d0 = int(np.floor(edge["offset"]))
+    search_limit = min(h - 4, max(d0 + 48, int(h * 0.22)))
+    tail_len = max(72, int(h * 0.16))
+    sample_limit = min(h - 2, search_limit + tail_len)
+    if d0 < 1 or d0 + 16 >= search_limit:
+        return edge
+    ts = np.linspace(w * 0.08, w * 0.92 - 1, min(160, w - 2)).astype(int)
+    center = edge["center"]
+    tx = ts - center
+    slope = edge["slope"]
+    depths = np.arange(0, sample_limit - d0)
+    ys = np.clip(np.rint((d0 + depths[:, None]) + slope * tx[None, :]).astype(int), 0, h - 1)
+    strip = view[ys, ts[None, :]]
+    lum = strip.mean(axis=2)
+    med = np.percentile(lum, 50, axis=1)
+    iqr = np.max(np.percentile(strip, 75, axis=1) - np.percentile(strip, 25, axis=1), axis=1)
+    max_j = search_limit - d0
+
+    # 1) Periodic sprocket-hole band immediately inside a thin outer dark rim
+    if d0 <= max(24, int(h * 0.05)):
+        spr = _sprocket_row_mask(lum)
+        if spr[:min(12, max_j)].sum() >= 3:
+            for j in range(3, max(4, max_j - 4)):
+                if not spr[j] and int(spr[j:min(len(spr), j + 7)].sum()) <= 1:
+                    tail = spr[min(len(spr), j + 4):min(len(spr), j + 4 + tail_len)]
+                    if len(tail) >= min(28, tail_len // 2) and float(tail.mean()) < 0.15:
+                        return dict(offset=float(d0 + j), slope=float(slope),
+                                    residual=max(float(edge.get("residual", 1.0)), 1.5),
+                                    confidence=0.54, center=center, method="dark-sprocket")
+
+    # 2) Defocused dark shadow ramp still rising gradually past d0 (NOT a sharp 1-2px step)
+    start_val = float(med[0])
+    if start_val < 0.42 and max_j >= 6:
+        check_len = min(max_j, max(24, int(h * 0.055)))
+        peak_val = float(np.max(med[:check_len]))
+        span = peak_val - start_val
+        if span >= 0.20 and float(med[2]) < start_val + 0.72 * span:
+            target = start_val + 0.88 * span
+            for j in range(4, check_len):
+                if med[j] >= target:
+                    diffs = np.diff(med[:j + 1])
+                    if float(np.mean(diffs >= -0.015)) >= 0.75 and float(np.median(iqr[:j])) < 0.28:
+                        return dict(offset=float(d0 + j), slope=float(slope),
+                                    residual=float(edge.get("residual", 1.0)),
+                                    confidence=float(edge["confidence"]), center=center, method="dark-ramp")
+                    break
+    return edge
+
+
+def _refine_inner_bright_rebate(view, outer_edge):
+    """After stripping a dark holder or sprocket band at outer_edge, check if a uniform
+    unexposed film-base strip lies immediately inside it; if so, advance past the rebate!
+
+    Crucially, this inspects ONLY the band inside outer_edge, preventing the outer
+    dark holder / sprocket holes from contaminating exterior uniformity checks.
+    """
+    h, w = view.shape[:2]
+    d0 = int(np.ceil(outer_edge["offset"] + outer_edge.get("residual", 1.0) + 1.0))
+    max_rebate = min(h // 6, max(16, int(h * 0.10)))
+    if d0 < 1 or d0 + 8 >= h:
+        return outer_edge
+    ts = np.linspace(w * 0.08, w * 0.92 - 1, min(160, w - 2)).astype(int)
+    center = outer_edge["center"]
+    tx = ts - center
+    slope = outer_edge["slope"]
+
+    is_sprocket_outer = outer_edge.get("method") == "dark-sprocket"
+    if not is_sprocket_outer:
+        out_y = np.clip(np.rint(np.maximum(0.0, outer_edge["offset"] * 0.5 + slope * tx)).astype(int), 0, h - 1)
+        outer_lum = float(np.median(view[out_y, ts].mean(axis=1)))
+        if outer_lum > 0.55:
+            return outer_edge
+
+    # Sample rows inside outer_edge parallel to its slope
+    depths = np.arange(0, min(max_rebate, h - d0 - 4))
+    if len(depths) < 6:
+        return outer_edge
+    ys = np.clip(np.rint((d0 + depths[:, None]) + slope * tx[None, :]).astype(int), 0, h - 1)
+    strip = view[ys, ts[None, :]]  # (len(depths), n_ts, 3)
+    lum = strip.mean(axis=2)
+    row_med = np.median(lum, axis=1)
+    row_iqr = np.max(np.percentile(strip, 75, axis=1) - np.percentile(strip, 25, axis=1), axis=1)
+
+    # Check if immediately inside outer_edge there is a uniform film-base plateau.
+    # For dark-sprocket edges on C-41, bare light-box holes crush orange base down to ~0.35-0.65.
+    peak_window = min(len(depths), max(6, int(h * 0.03)))
+    peak_idx = int(np.argmax(row_med[:peak_window]))
+    peak_val = float(row_med[peak_idx])
+    min_peak = 0.35 if is_sprocket_outer else 0.78
+    max_iqr = 0.10 if is_sprocket_outer else 0.14
+    if peak_val < min_peak or float(row_iqr[peak_idx]) > max_iqr:
+        return outer_edge
+
+    # Look for a consistent bright -> darker transition (negative polarity into exposed image)
+    best_y = None
+    best_drop = 0.0
+    min_drop = 0.12 if is_sprocket_outer else 0.05
+    for j in range(peak_idx + 1, len(depths) - 3):
+        inner_l = lum[j + 2]
+        outer_l = lum[max(peak_idx, j - 2)]
+        diff = outer_l - inner_l  # positive means bright base -> darker image
+        if float(np.mean(diff > 0.025)) >= 0.74:
+            drop = float(np.median(diff))
+            if drop > max(min_drop, best_drop):
+                best_drop = drop
+                best_y = j
+                break
+    if best_y is None:
+        return outer_edge
+    if best_y > peak_idx + 1:
+        rebate_iqr = float(np.median(row_iqr[peak_idx:best_y]))
+        if rebate_iqr > max_iqr:
+            return outer_edge
+    new_offset = float(d0 + best_y + 1.0)
+    return dict(
+        offset=new_offset,
+        slope=float(slope),
+        residual=float(outer_edge["residual"]),
+        confidence=float(outer_edge["confidence"]),
+        center=center,
+        method="dark-holder+base",
+    )
+
+
+def _detect_bright_base_edge(view, expected_angle_slope=None, strict_polarity=False):
+    """Specialized detector for scans WITHOUT dark borders (bare bright orange/clear film base).
+
+    Uses the optical law of negatives: unexposed film base is ALWAYS brighter (higher
+    transmittance) than exposed film, and after linear detrending across the frame width
+    (removing light-box vignetting), the upper-half rebate profile is smooth and uniform
+    even when dark film-edge numbers ("34A", "SHD400") appear along part of the rebate.
+    """
+    h, w = view.shape[:2]
+    ts = np.linspace(w * 0.08, w * 0.92 - 1, min(160, w - 2)).astype(int)
+    center = (w - 1) / 2.0
+    tx = ts - center
+    tx_norm = tx / max(w * 0.5, 1.0)
+    limit = max(6, int(h * 0.22))
+
+    # Pool along the physical edge direction to suppress film grain
+    rad = max(2, round(w * 0.008))
+    smooth = sum(view[:, np.clip(ts + i, 0, w - 1)] for i in range(-rad, rad + 1)) / (2 * rad + 1)
+    lum = smooth.mean(axis=2)
+
+    # Outer strip must actually be bright film base (not mid-gray sky or dark scene)
+    outer_lum = float(np.median(lum[:min(4, limit)]))
+    p95_all = float(np.percentile(lum[:min(h, limit * 3)], 95))
+    if outer_lum < max(0.70, p95_all * 0.82):
+        return None
+
+    # Signed inward gradient: ONLY bright -> darker transitions (outer - inner > 0)
+    step = max(2, round(h * 0.004))
+    signed_grad = np.zeros((h, len(ts)), dtype=np.float32)
+    signed_grad[step:h - step] = np.maximum(0.0, lum[:h - 2 * step] - lum[2 * step:])
+    noise = float(np.median(np.abs(np.diff(lum[:min(8, limit)], axis=0))))
+    thr = np.full(len(ts), max(0.012, noise * 3.0), dtype=np.float32)
+
+    if expected_angle_slope is not None:
+        base_deg = float(np.degrees(np.arctan(expected_angle_slope)))
+        angles = np.arange(max(-8.0, base_deg - 1.0), min(8.0, base_deg + 1.0) + 1e-6, 0.08)
+    else:
+        angles = np.unique(np.r_[np.arange(-2.0, 2.01, 0.1), np.arange(-8.0, 8.01, 0.4)])
+    slopes = np.tan(np.radians(angles))
+
+    voted = (decast_accel.vote_edges(signed_grad, limit, tx, thr, slopes)
+             if (decast_accel is not None and decast_accel.AVAILABLE) else None)
+    if voted is None:
+        voted = []
+        ds = np.arange(1, limit, dtype=np.float32)
+        cols = np.arange(len(ts))[None, :]
+        tx_f = tx.astype(np.float32)
+        inv_thr = 1.0 / thr
+        for slope in slopes:
+            yy = np.rint(ds[:, None] + np.float32(slope) * tx_f).astype(np.int32)
+            valid = (yy >= 1) & (yy < limit)
+            st = signed_grad[np.clip(yy, 1, h - 2), cols]
+            sup = ((st > thr) & valid).mean(axis=1)
+            sc = np.mean(np.minimum(st * inv_thr, np.float32(5.0)) * valid, axis=1) * sup * sup
+            for _ in range(4):
+                j = int(np.argmax(sc))
+                if sc[j] <= 0:
+                    break
+                if sup[j] >= 0.55:
+                    voted.append((float(sc[j]), float(ds[j]), float(slope)))
+                sc[max(0, j - 3):j + 4] = 0
+
+    voted.sort(key=lambda v: v[0] / (1.0 + 10.0 * v[1] / h), reverse=True)
+    tested = []
+    accepted = []
+    for _, offset, slope in voted:
+        if any(abs(offset - d) < 3 and abs((slope - m) * w) < 5 for d, m in tested):
+            continue
+        tested.append((offset, slope))
+        if len(tested) > 32:
+            break
+        pred = offset + slope * tx
+        ys = np.rint(pred).astype(int)[None, :] + np.arange(-3, 4)[:, None]
+        st = signed_grad[np.clip(ys, 1, h - 2), np.arange(len(ts))]
+        best = np.argmax(st, axis=0)
+        pts = ys[best, np.arange(len(ts))].astype(float)
+        good = (st[best, np.arange(len(ts))] > thr) & (pts >= 1)
+        for _ in range(3):
+            if int(good.sum()) < len(ts) * 0.50:
+                break
+            slope, offset = np.polyfit(tx[good], pts[good], 1)
+            good &= np.abs(pts - (offset + slope * tx)) <= 2.2
+        if float(good.mean()) < 0.55 or abs(slope) > np.tan(np.radians(8.0)):
+            continue
+        if min(g.mean() for g in np.array_split(good, 4)) < 0.30:
+            continue
+        boundary = offset + slope * tx
+        if np.percentile(boundary, 10) < 1 or np.max(boundary) > limit:
+            continue
+
+        # Strict negative polarity across the frame (bright base -> darker exposed image)
+        reach = max(3, min(int(np.maximum(3.0, np.percentile(boundary, 25) * 0.75)), round(h * 0.008)))
+        y_out = np.clip(np.rint(boundary - reach).astype(int), 0, h - 1)
+        y_in = np.clip(np.rint(boundary + reach).astype(int), 0, h - 1)
+        delta = lum[y_out, np.arange(len(ts))] - lum[y_in, np.arange(len(ts))]
+        med_delta = float(np.median(delta))
+        min_med_delta = max(0.030 if strict_polarity else 0.025, 3.2 * noise)
+        min_pos_frac = 0.75 if strict_polarity else 0.72
+        if float(np.mean(delta > 0.015)) < min_pos_frac or med_delta < min_med_delta:
+            continue
+
+        # Exterior must be bright AND smooth after removing linear light-box vignetting.
+        # Use robust linear fit on the brighter 75% of columns so dark edge numbers ("34A")
+        # printed on a bright rebate do not veto a genuine high-contrast film edge.
+        depths = np.linspace(0.10, 0.80, 7)[:, None] * np.maximum(boundary - 2, 0)
+        ext = smooth[np.rint(depths).astype(int), np.arange(len(ts))]  # (7, n_ts, 3)
+        ext_lum = ext.mean(axis=2)
+        if float(np.median(ext_lum)) < max(0.70, p95_all * 0.82):
+            continue
+        detrend_iqr = []
+        upper_spreads = []
+        for row in ext_lum:
+            keep = row >= np.percentile(row, 25)
+            c1, c0 = np.polyfit(tx_norm[keep], row[keep], 1)
+            res = row - (c1 * tx_norm + c0)
+            detrend_iqr.append(float(np.percentile(res, 75) - np.percentile(res, 25)))
+            upper_spreads.append(float(np.percentile(res, 85) - np.percentile(res, 35)))
+        uniformity = float(np.median(detrend_iqr))
+        upper_u = float(np.median(upper_spreads))
+        # High-contrast cliff (e.g. 0.95 -> 0.25 with dark edge lettering on rebate) uses upper_u
+        if med_delta >= 0.16:
+            if upper_u > 0.065:
+                continue
+            eff_u = upper_u
+        else:
+            if uniformity > 0.055:
+                continue
+            flat_res = (ext_lum - np.median(ext_lum, axis=1, keepdims=True)).ravel()
+            if float(np.percentile(flat_res, 92) - np.percentile(flat_res, 8)) > 0.14:
+                continue
+            eff_u = uniformity
+
+        residual = float(np.percentile(np.abs(pts[good] - boundary[good]), 95))
+        conf = float(good.mean() * max(0.0, 1.0 - eff_u / 0.16))
+        accepted.append((conf, offset, slope, residual))
+
+    if not accepted:
+        return None
+    best_conf = max(v[0] for v in accepted)
+    viable = [v for v in accepted if v[0] >= max(0.48, best_conf * 0.85)]
+    if not viable:
+        return None
+    conf, offset, slope, residual = min(viable, key=lambda v: v[1])
+    return dict(offset=float(offset), slope=float(slope), residual=float(residual),
+                confidence=round(min(conf, 0.82), 3), center=center, method="bright-base")
+
+
+def _apply_aspect_lock_rect(rect, shape, aspect_lock="free"):
+    """Center-crop rect inward to match a target aspect ratio (e.g. '1:1', '4:3', '3:2')."""
+    if not rect or len(rect) != 4:
+        return rect
+    ratios = {"1:1": 1.0, "4:3": 4.0 / 3.0, "3:4": 3.0 / 4.0, "3:2": 1.5, "2:3": 2.0 / 3.0, "6:7": 6.0 / 7.0, "7:6": 7.0 / 6.0}
+    target = ratios.get(str(aspect_lock or "free").strip())
+    if not target:
+        return rect
+    h, w = int(shape[0]), int(shape[1])
+    if h <= 0 or w <= 0:
+        return rect
+    x0, y0, x1, y1 = [float(v) for v in rect]
+    aspect = float(w) / float(h)
+    cur_w = (x1 - x0) * aspect
+    cur_h = y1 - y0
+    if cur_w <= 1e-4 or cur_h <= 1e-4:
+        return rect
+    if cur_w / cur_h > target:
+        new_w = cur_h * target
+        dx = (cur_w - new_w) / aspect / 2.0
+        x0 += dx
+        x1 -= dx
+    else:
+        new_h = cur_w / target
+        dy = (cur_h - new_h) / 2.0
+        y0 += dy
+        y1 -= dy
+    return [round(max(0.0, x0), 5), round(max(0.0, y0), 5), round(min(1.0, x1), 5), round(min(1.0, y1), 5)]
+
+
+def _detect_positive_slide_aperture(lin_oriented):
+    """Detect a bright positive/reversal slide aperture inside a dark copy-stand carrier mask."""
+    sv = stats_view(np.clip(lin_oriented, 0.0, 1.0), 800) @ LUMA_W.astype(np.float32)
+    h, w = sv.shape
+    if h < 32 or w < 32:
+        return None
+    # Estimate outer dark carrier mask floor from the outermost 6% left/right strips
+    outer = np.concatenate([sv[:, : max(4, int(w * 0.06))].ravel(), sv[:, min(w - 4, int(w * 0.94)) :].ravel()])
+    mask_lvl = float(np.percentile(outer, 90))
+    inner = sv[int(h * 0.25) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)]
+    inner_p75 = float(np.percentile(inner, 75))
+    if inner_p75 <= max(mask_lvl * 2.2, 0.015):
+        return None
+    thr = max(mask_lvl * 3.5, mask_lvl + 0.0025, min(inner_p75 * 0.08, 0.02))
+
+    col_p85 = np.percentile(sv[int(h * 0.10) : int(h * 0.90), :], 85, axis=0)
+    xs = np.where(col_p85 > thr)[0]
+    if len(xs) < w * 0.30:
+        return None
+    x0, x1 = float(xs[0]) / w, float(xs[-1]) / w
+
+    ix0 = max(0, int((x0 + 0.03) * w))
+    ix1 = min(w, int((x1 - 0.03) * w))
+    row_p85 = np.percentile(sv[:, ix0:ix1], 85, axis=1)
+    ys = np.where(row_p85 > thr)[0]
+    if len(ys) < h * 0.30:
+        return None
+    y0, y1 = float(ys[0]) / h, float(ys[-1]) / h
+
+    # Small 0.6% inward margin so no dark carrier edge leaks into positive stretch
+    pad_x, pad_y = 0.006, 0.006
+    x0 = min(0.45, max(0.0, x0 + pad_x))
+    x1 = max(0.55, min(1.0, x1 - pad_x))
+    y0 = min(0.45, max(0.0, y0 + pad_y))
+    y1 = max(0.55, min(1.0, y1 - pad_y))
+    if (x1 - x0) < 0.25 or (y1 - y0) < 0.25:
+        return None
+    return [round(x0, 5), round(y0, 5), round(x1, 5), round(y1, 5)]
+
+
+def _detect_medium_120_inner(lin_oriented):
+    """Two-stage 120 medium-format border peeling:
+    Stage 1 strips outer bright copy-stand light-table backlight.
+    Stage 2 strips uniform unexposed clear-base black border inside the 120 film strip
+    (e.g. 645 negatives scanned in a wider 6x6 holder)."""
+    sv = stats_view(np.clip(lin_oriented, 0.0, 1.0), 800) @ LUMA_W.astype(np.float32)
+    h, w = sv.shape
+    if h < 32 or w < 32:
+        return None
+
+    # Identify which axis carries the bright light-table surround (top/bottom or left/right)
+    top_bot_med = float(np.percentile(np.concatenate([sv[: max(4, int(h * 0.08))].ravel(), sv[min(h - 4, int(h * 0.92)) :].ravel()]), 80))
+    left_right_med = float(np.percentile(np.concatenate([sv[:, : max(4, int(w * 0.08))].ravel(), sv[:, min(w - 4, int(w * 0.92)) :].ravel()]), 80))
+    center_med = float(np.percentile(sv[int(h * 0.3) : int(h * 0.7), int(w * 0.3) : int(w * 0.7)], 50))
+    lt_val = max(top_bot_med, left_right_med)
+    if lt_val <= max(center_med * 1.4, 0.12):
+        return None
+    film_thr = lt_val * 0.65
+
+    col_med = np.median(sv[int(h * 0.30) : int(h * 0.70), :], axis=0)
+    row_med = np.median(sv[:, int(w * 0.20) : int(w * 0.80)], axis=1)
+    inside_x = np.where(col_med < film_thr)[0]
+    inside_y = np.where(row_med < film_thr)[0]
+    if len(inside_x) < w * 0.25 or len(inside_y) < h * 0.25:
+        return None
+    fx0, fx1 = int(inside_x[0]), int(inside_x[-1])
+    fy0, fy1 = int(inside_y[0]), int(inside_y[-1])
+
+    # Stage 2: peel uniform unexposed clear-base margin along the narrower film axis
+    def _peel_1d(strip_2d):
+        # strip_2d has shape (L, W_inner): scan inward from 0 and L-1 up to 18%
+        L = strip_2d.shape[0]
+        if L < 40:
+            return 0, L - 1
+        p50 = np.percentile(strip_2d, 50, axis=1)
+        std = np.std(strip_2d, axis=1)
+        band = max(4, int(L * 0.04))
+        border_sample = np.concatenate([p50[2 : min(L, 2 + band)], p50[max(0, L - 2 - band) : L - 2]])
+        base_lvl = float(np.median(border_sample))
+        if base_lvl < 0.02:
+            return 0, L - 1
+        limit = int(L * 0.18)
+        lo_i = 0
+        for ii in range(0, limit):
+            if p50[ii] < base_lvl * 0.86 or std[ii] > base_lvl * 0.12:
+                lo_i = ii
+                break
+        hi_i = L - 1
+        for ii in range(L - 1, L - 1 - limit, -1):
+            if p50[ii] < base_lvl * 0.86 or std[ii] > base_lvl * 0.12:
+                hi_i = ii
+                break
+        return lo_i, hi_i
+
+    inner_sub = sv[fy0 : fy1 + 1, fx0 : fx1 + 1]
+    py0, py1 = _peel_1d(inner_sub[:, int(inner_sub.shape[1] * 0.12) : int(inner_sub.shape[1] * 0.88)])
+    px0, px1 = _peel_1d(inner_sub[int(inner_sub.shape[0] * 0.12) : int(inner_sub.shape[0] * 0.88), :].T)
+
+    x0 = float(fx0 + px0) / w + 0.006
+    x1 = float(fx0 + px1) / w - 0.006
+    y0 = float(fy0 + py0) / h + 0.006
+    y1 = float(fy0 + py1) / h - 0.006
+    if (x1 - x0) < 0.25 or (y1 - y0) < 0.25:
+        return None
+    return [round(max(0.0, x0), 5), round(max(0.0, y0), 5), round(min(1.0, x1), 5), round(min(1.0, y1), 5)]
+
+
+def refine_roll_crop_consensus(items, max_edge_deviation=0.035, aspect_lock="free"):
+    """Apply Roll Gate Consensus across a roll of per-frame crop alignment results.
+
+    Groups frames by canvas aspect (landscape vs portrait) so mixed rolls never conflict.
+    When >= 3 frames in a bucket have reliable borders (detected_edges >= 3), computes
+    the median physical film gate and snaps any single-frame outlier edge drifting by
+    more than max_edge_deviation (caused by light leaks, night skies, or dark roofs)
+    back to the roll's true film gate.
+    """
+    out = [dict(it) for it in items]
+    buckets = {}
+    for idx, it in enumerate(out):
+        sh = it.get("analysis_shape") or [1, 1]
+        bucket = "port" if (len(sh) >= 2 and sh[0] > sh[1]) else "land"
+        buckets.setdefault(bucket, []).append(idx)
+
+    for bucket, indices in buckets.items():
+        reliable = []
+        reliable_angles = []
+        for idx in indices:
+            it = out[idx]
+            r = it.get("rect")
+            if (it.get("status") != "uncertain" and int(it.get("detected_edges", 0)) >= 3
+                    and isinstance(r, (list, tuple)) and len(r) == 4 and r[2] > r[0] and r[3] > r[1]):
+                reliable.append(r)
+                if it.get("leveled"):
+                    reliable_angles.append(float(it.get("angle", 0.0)))
+        if len(reliable) < 3:
+            if aspect_lock and aspect_lock != "free":
+                for idx in indices:
+                    it = out[idx]
+                    if it.get("status") != "uncertain" and it.get("rect"):
+                        it["rect"] = _apply_aspect_lock_rect(it["rect"], it.get("analysis_shape") or [2, 3], aspect_lock)
+            continue
+
+        arr = np.asarray(reliable, dtype=np.float64)
+        med = np.median(arr, axis=0)
+        med_angle = round(float(np.median(reliable_angles)), 2) if reliable_angles else 0.0
+
+        for idx in indices:
+            it = out[idx]
+            r = it.get("rect")
+            sh = it.get("analysis_shape") or [2, 3]
+            if it.get("status") == "uncertain" or not r or len(r) != 4 or r[2] <= r[0] or r[3] <= r[1]:
+                snapped = [round(float(v), 5) for v in med]
+                if aspect_lock and aspect_lock != "free":
+                    snapped = _apply_aspect_lock_rect(snapped, sh, aspect_lock)
+                it["rect"] = snapped
+                it["angle"] = med_angle
+                it["status"] = "consensus"
+                it["consensus_edges"] = ["left", "top", "right", "bottom"]
+                it["consensus_note"] = "按整卷片框共识补全片框"
+                continue
+
+            new_r = [float(v) for v in r]
+            snapped_edges = []
+            for ei, ename in enumerate(("left", "top", "right", "bottom")):
+                if abs(new_r[ei] - float(med[ei])) > float(max_edge_deviation):
+                    new_r[ei] = float(med[ei])
+                    snapped_edges.append(ename)
+            if new_r[2] <= new_r[0] + 0.1 or new_r[3] <= new_r[1] + 0.1:
+                new_r = [float(v) for v in med]
+                snapped_edges = ["left", "top", "right", "bottom"]
+            new_r = [round(v, 5) for v in new_r]
+            if aspect_lock and aspect_lock != "free":
+                new_r = _apply_aspect_lock_rect(new_r, sh, aspect_lock)
+            it["rect"] = new_r
+            if snapped_edges:
+                it["consensus_edges"] = snapped_edges
+                it["consensus_note"] = f"已按整卷共识修正离群边（{','.join(snapped_edges)}）"
+    return out
+
+
+def detect_film_frame(lin_oriented, border_mode="auto"):
+    """Detect four physical borders with multi-mode scanning awareness:
+    - dark_holder: strips opaque film holder (including periodic 35mm sprocket-hole bands,
+      outer plastic bezel seams, and defocused macro shadow ramps), then strips any inner
+      bright film-base rebate.
+    - bright_base: strips bare high-transmittance film base without black borders
+      using negative polarity + light-box detrended uniformity (immune to edge lettering).
+    - positive_slide: detects bright positive/reversal slide aperture inside dark carrier mask.
+    - medium_120: two-stage 120 strip peeling (outer white backlight + inner unexposed film border).
+    - coupled X<->Y span re-detection: when one axis has a wide holder (e.g. vertical/645
+      frame), restricts perpendicular border sampling strictly inside the valid film span.
+    - auto (default): automatically classifies dark_holder vs bright_base vs none.
+    Never invents a fallback crop for borderless frames.
+    """
+    mode = str(border_mode or "auto").strip().lower()
+    if mode not in ("auto", "dark_holder", "bright_base", "positive_slide", "medium_120"):
+        mode = "auto"
     full = dict(rect=[0.0, 0.0, 1.0, 1.0], confidence=0.0,
-                detected_edges=0, status="uncertain", edges={}, analysis_shape=list(np.shape(lin_oriented)[:2]))
+                detected_edges=0, status="uncertain", edges={},
+                border_type="none", border_mode=mode,
+                analysis_shape=list(np.shape(lin_oriented)[:2]))
+    if mode == "positive_slide":
+        rect = _detect_positive_slide_aperture(lin_oriented)
+        if rect is None:
+            return full
+        return dict(rect=rect, confidence=0.88, detected_edges=4, status="detected",
+                    edges={k: dict(offset=0.0, slope=0.0, confidence=0.88, method="positive-slide")
+                           for k in ("left", "top", "right", "bottom")},
+                    border_type="positive_slide", border_mode=mode,
+                    analysis_shape=list(np.shape(lin_oriented)[:2]))
+    if mode == "medium_120":
+        rect = _detect_medium_120_inner(lin_oriented)
+        if rect is None:
+            return full
+        return dict(rect=rect, confidence=0.86, detected_edges=4, status="detected",
+                    edges={k: dict(offset=0.0, slope=0.0, confidence=0.86, method="medium-120")
+                           for k in ("left", "top", "right", "bottom")},
+                    border_type="medium_120", border_mode=mode,
+                    analysis_shape=list(np.shape(lin_oriented)[:2]))
     try:
         a = _film_edge_image(lin_oriented)
     except (ValueError, TypeError):
         return full
     h, w = a.shape[:2]
-    edges = dict(top=_detect_outer_edge(a), bottom=_detect_outer_edge(a[::-1]),
-                 left=_detect_outer_edge(a.transpose(1, 0, 2)),
-                 right=_detect_outer_edge(a[:, ::-1].transpose(1, 0, 2)))
-    # Weak-edge recovery requires independent physical-frame evidence. It never
-    # discovers a frame in a borderless scene and never determines leveling.
+    detected_type, side_info = _classify_scan_border(a)
+    active_type = detected_type if mode == "auto" else mode
+
+    views = dict(
+        top=a,
+        bottom=a[::-1],
+        left=a.transpose(1, 0, 2),
+        right=a[:, ::-1].transpose(1, 0, 2),
+    )
+
+    # Pass 1: Standard high-precision outer contrast-edge voting
+    edges = {name: _detect_outer_edge(view) for name, view in views.items()}
+
+    # Pass 2A: Dark-holder specialized recovery (sprockets, dark interior bezel, defocused ramps, inner rebate)
+    if active_type == "dark_holder":
+        for name, view in views.items():
+            si = side_info[name]
+            if edges[name] is None and (si["dark"] or si["soft_ramp"] or (mode == "dark_holder" and si["p15"] < 0.35)):
+                edges[name] = _detect_sprocket_or_ramp_edge(
+                    view, allow_soft_dark_start=(mode == "dark_holder" or si["soft_ramp"])
+                )
+            elif edges[name] is not None and (si["dark"] or si["soft_ramp"] or edges[name]["offset"] > view.shape[0] * 0.02):
+                # Advance past outer bezel seams (pitch-black interior), sprockets, or continuing shadow ramps
+                if si["dark"]:
+                    edges[name] = _advance_past_sprocket_or_ramp(view, edges[name])
+                else:
+                    edges[name] = _advance_past_dark_interior(view, edges[name])
+            # If we found an outer dark/sprocket edge, check for an inner bright film-base strip right behind it
+            if edges[name] is not None and (
+                si["dark"] or edges[name].get("method") in ("dark-ramp", "dark-sprocket")
+            ):
+                edges[name] = _refine_inner_bright_rebate(view, edges[name])
+
+    # Pass 2B: Bright-base specialized recovery (no black holder, bare bright orange/clear rebate)
+    strong_angles = [(1 if name in ('top', 'right') else -1) * np.degrees(np.arctan(edge['slope']))
+                     for name, edge in edges.items() if edge is not None and edge['confidence'] >= .75]
+    if active_type == "bright_base" or (active_type == "dark_holder" and any(side_info[n]["bright"] for n in views)):
+        has_any_edge = any(e is not None for e in edges.values())
+        for name, view in views.items():
+            if edges[name] is not None:
+                continue
+            si = side_info[name]
+            if active_type == "dark_holder" and not si["bright"]:
+                continue
+            if not si["bright"] and mode != "bright_base":
+                continue
+            if strong_angles:
+                ref_deg = float(np.median(strong_angles))
+                sign = 1 if name in ('top', 'right') else -1
+                exp_slope = float(np.tan(np.radians(sign * ref_deg)))
+                edge = _detect_bright_base_edge(view, expected_angle_slope=exp_slope)
+            else:
+                # Run even when Pass 1 found 0 edges (e.g. gentle bright-base negative),
+                # using stricter polarity when no other strong physical edge exists yet.
+                edge = _detect_bright_base_edge(view, strict_polarity=(not has_any_edge and mode != "bright_base"))
+            if edge is not None:
+                if strong_angles:
+                    angle = (1 if name in ('top', 'right') else -1) * np.degrees(np.arctan(edge['slope']))
+                    if min(abs(angle - reference) for reference in strong_angles) > 1.2:
+                        continue
+                edges[name] = edge
+
+    # Pass 2C: Coupled perpendicular span re-detection (handles vertical/645/offset frames where
+    # wide holders on one axis contaminated the scanlines of the perpendicular axis)
+    def _edge_inset_px(edge, span):
+        if edge is None:
+            return 0
+        endpoints = [edge['offset'] + edge['slope'] * (t - edge['center']) for t in (0, span - 1)]
+        return max(0, int(np.ceil(max(endpoints) + 1.0 + edge['residual'])))
+
+    def _detect_on_cropped_span(full_view, start_c, end_c, side_name):
+        sub = full_view[:, start_c:end_c]
+        if sub.shape[1] < 48:
+            return None
+        e = _detect_outer_edge(sub)
+        if e is None and mode != "bright_base":
+            e = _detect_sprocket_or_ramp_edge(sub, allow_soft_dark_start=(active_type == "dark_holder"))
+        if e is None:
+            e = _detect_bright_base_edge(sub, strict_polarity=True)
+        if e is None:
+            return None
+        if active_type == "dark_holder":
+            e = _advance_past_dark_interior(sub, e)
+            e = _refine_inner_bright_rebate(sub, e)
+        # Map sub-view center back to full-view center coordinates
+        full_center = (full_view.shape[1] - 1) / 2.0
+        sub_center_in_full = start_c + e["center"]
+        new_offset = e["offset"] + e["slope"] * (full_center - sub_center_in_full)
+        return dict(offset=float(new_offset), slope=float(e["slope"]),
+                    residual=float(e["residual"]), confidence=float(e["confidence"]),
+                    center=full_center, method=e["method"])
+
+    lx_px = _edge_inset_px(edges["left"], h)
+    rx_px = _edge_inset_px(edges["right"], h)
+    if (lx_px > w * 0.06 or rx_px > w * 0.06) and (edges["top"] is None or edges["bottom"] is None):
+        x_lo = min(w - 48, lx_px + 4)
+        x_hi = max(x_lo + 48, w - rx_px - 4)
+        if x_hi - x_lo >= max(48, int(w * 0.28)):
+            for side_name in ("top", "bottom"):
+                if edges[side_name] is None:
+                    e = _detect_on_cropped_span(views[side_name], x_lo, x_hi, side_name)
+                    if e is not None:
+                        edges[side_name] = e
+
+    ty_px = _edge_inset_px(edges["top"], w)
+    by_px = _edge_inset_px(edges["bottom"], w)
+    if (ty_px > h * 0.06 or by_px > h * 0.06) and (edges["left"] is None or edges["right"] is None):
+        y_lo = min(h - 48, ty_px + 4)
+        y_hi = max(y_lo + 48, h - by_px - 4)
+        if y_hi - y_lo >= max(48, int(h * 0.28)):
+            for side_name in ("left", "right"):
+                if edges[side_name] is None:
+                    # Note: left/right views are transposed (axis 1 is original y)
+                    e = _detect_on_cropped_span(views[side_name], y_lo, y_hi, side_name)
+                    if e is not None:
+                        edges[side_name] = e
+
+    # Pass 3: Existing weak-edge recovery (requires independent strong physical-frame evidence)
     strong_angles = [(1 if name in ('top', 'right') else -1) * np.degrees(np.arctan(edge['slope']))
                      for name, edge in edges.items() if edge is not None and edge['confidence'] >= .75]
     if strong_angles:
-        views = dict(top=a, bottom=a[::-1], left=a.transpose(1, 0, 2), right=a[:, ::-1].transpose(1, 0, 2))
         for name, view in views.items():
             if edges[name] is not None:
                 continue
@@ -1010,12 +1985,14 @@ def detect_film_frame(lin_oriented):
     return dict(analysis_shape=[h, w], rect=[round(float(v), 5) for v in rect],
                 confidence=round(float(np.mean([e['confidence'] for e in found])), 3) if found else 0.0,
                 detected_edges=len(found), status="detected" if len(found) == 4 else
-                "partial" if found else "uncertain", edges=edges)
+                "partial" if found else "uncertain", edges=edges,
+                border_type=active_type if found else "none",
+                border_mode=mode)
 
 
-def detect_film_rect(lin_oriented):
+def detect_film_rect(lin_oriented, border_mode="auto"):
     """Return normalized crop coordinates; uncertain sides retain the full image."""
-    return detect_film_frame(lin_oriented)['rect']
+    return detect_film_frame(lin_oriented, border_mode=border_mode)['rect']
 
 
 def _robust_slope(x, y, max_tan, iters=240, thresh=1.5):
@@ -1143,7 +2120,7 @@ def _aligned_frame_rect(frame, angle):
     return rect.tolist()
 
 
-def detect_film_alignment(lin_oriented, current_angle=0.0, auto_level=True, reference=None):
+def detect_film_alignment(lin_oriented, current_angle=0.0, auto_level=True, reference=None, border_mode="auto", aspect_lock="free"):
     """Joint crop/level from the original image; current angle is an absolute angle.
 
     Repeated Auto clicks are idempotent. If angle evidence is insufficient, keep
@@ -1172,7 +2149,22 @@ def detect_film_alignment(lin_oriented, current_angle=0.0, auto_level=True, refe
                       edge_coverage=round(count / 4, 2), warnings=warnings)
         return result
 
-    frame = detect_film_frame(lin_oriented)
+    bmode = str(border_mode or "auto").strip().lower()
+    if bmode in ("positive_slide", "medium_120"):
+        # Estimate subtle tilt from standard frame edges when available, while using the specialized aperture crop
+        base_frame = detect_film_frame(lin_oriented, border_mode="auto")
+        est = _frame_level(base_frame) if auto_level else None
+        angle = float(current_angle) if (est is None or abs(est) > 2.0) else float(est)
+        spec = detect_film_frame(lin_oriented, border_mode=bmode)
+        if spec["status"] == "uncertain":
+            spec.update(angle=round(float(current_angle), 2), leveled=False, angle_status="preserved")
+            return diagnostics(spec)
+        rect = _apply_aspect_lock_rect(spec["rect"], spec["analysis_shape"], aspect_lock)
+        spec.update(rect=rect, angle=round(angle, 2), leveled=(est is not None and abs(est) <= 2.0),
+                    angle_status="detected" if (est is not None and abs(est) <= 2.0) else "preserved")
+        return diagnostics(spec)
+
+    frame = detect_film_frame(lin_oriented, border_mode=border_mode)
     # A moved copy stand / different framing must not borrow an unrelated crop.
     if reference is not None:
         measured = _aligned_frame_rect(frame, float(current_angle))
@@ -1222,6 +2214,7 @@ def detect_film_alignment(lin_oriented, current_angle=0.0, auto_level=True, refe
                     rect[i] = max(rect[i], value) if i < 2 else min(rect[i], value)
                     reference_edges.append(name)
         count = sum(e is not None for e in result['edges'].values())
+        rect = _apply_aspect_lock_rect(rect, result.get('analysis_shape') or list(np.shape(lin_oriented)[:2]), aspect_lock)
         result.update(rect=rect, detected_edges=count,
                       reference_edges=reference_edges,
                       reference_samples=reference['samples'] if reference_edges or borrowed_angle else 0,
@@ -2487,6 +3480,10 @@ def main():
     ap.add_argument("--auto-crop", action="store_true", dest="auto_crop",
                     help="自动检测胶片画面区域并当作 --crop-rect 用"
                          "（已显式给 --crop-rect 时不生效）")
+    ap.add_argument("--border-mode", default="auto", dest="border_mode",
+                    choices=["auto", "dark_holder", "bright_base"],
+                    help="自动裁剪的片边判断模式：auto=自动判断(默认)，"
+                         "dark_holder=周围有黑边(片夹/齿孔)，bright_base=周围无黑边(纯亮片基)")
     ap.add_argument("--auto-level", action="store_true", dest="auto_level",
                     help="自动校平：检测画面倾斜角并旋正（和 --auto-crop 一起用最好）")
     ap.add_argument("--negadoctor", action="store_true", dest="negadoctor",
@@ -2661,7 +3658,9 @@ def main():
                 # Use one geometry solution for both leveling and cropping.
                 fargs = argparse.Namespace(**vars(args))
                 small = orient_image(stats_view(lin, max_side=1500), args.rotate, args.flip)
-                alignment = detect_film_alignment(small, args.level_angle, auto_level=do_level)
+                alignment = detect_film_alignment(
+                    small, args.level_angle, auto_level=do_level,
+                    border_mode=getattr(args, "border_mode", "auto"))
                 if do_level:
                     fargs.level_angle = alignment['angle']
                     print(f"[{idx}/{len(files)}] 自动校平：{fargs.level_angle:+.2f}°")

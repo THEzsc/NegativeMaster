@@ -4,6 +4,19 @@ struct CurveEditor: View {
   @Binding var value: J
   let channel: String
   @State private var active: Int?
+  private let pad: CGFloat = 7
+
+  static func clampPoint(_ point: [Double], at index: Int, in points: [[Double]], minGap: Double = 0.01) -> [Double] {
+    guard points.indices.contains(index) else {
+      return [min(1, max(0, point[0])), min(1, max(0, point[1]))]
+    }
+    let low = index == 0 ? 0.0 : points[index - 1][0] + minGap
+    let high = index == points.count - 1 ? 1.0 : points[index + 1][0] - minGap
+    let clampedX = low <= high ? min(high, max(low, point[0])) : points[index][0]
+    let clampedY = min(1.0, max(0.0, point[1]))
+    return [clampedX, clampedY]
+  }
+
   var points: [[Double]] {
     let p = value.array.map { $0.array.map(\.double) }.filter {
       $0.count == 2 && $0.allSatisfy { $0.isFinite && (0...1).contains($0) }
@@ -22,63 +35,98 @@ struct CurveEditor: View {
     channel == "curve_r"
       ? .red : channel == "curve_g" ? .green : channel == "curve_b" ? .blue : .primary
   }
+  private func plotRect(for size: CGSize) -> CGRect {
+    CGRect(
+      x: pad,
+      y: pad,
+      width: max(1, size.width - pad * 2),
+      height: max(1, size.height - pad * 2))
+  }
+  private func canvasPoint(_ p: [Double], in size: CGSize) -> CGPoint {
+    let r = plotRect(for: size)
+    return CGPoint(x: r.minX + p[0] * r.width, y: r.minY + (1 - p[1]) * r.height)
+  }
+  private func normalizedPoint(_ q: CGPoint, in size: CGSize) -> [Double] {
+    let r = plotRect(for: size)
+    let x = min(1, max(0, (q.x - r.minX) / r.width))
+    let y = min(1, max(0, 1 - (q.y - r.minY) / r.height))
+    return [x, y]
+  }
   var body: some View {
     GeometryReader { g in
-      Canvas { ctx, size in
-        let rect = CGRect(origin: .zero, size: size)
-        ctx.fill(
-          Path(roundedRect: rect, cornerRadius: 8),
-          with: .color(Color(nsColor: .textBackgroundColor)))
-        var grid = Path()
-        for i in 1...3 {
-          let f = Double(i) / 4
-          grid.move(to: CGPoint(x: size.width * f, y: 0))
-          grid.addLine(to: CGPoint(x: size.width * f, y: size.height))
-          grid.move(to: CGPoint(x: 0, y: size.height * f))
-          grid.addLine(to: CGPoint(x: size.width, y: size.height * f))
-        }
-        ctx.stroke(grid, with: .color(.secondary.opacity(0.18)), lineWidth: 1)
-        var diagonal = Path()
-        diagonal.move(to: CGPoint(x: 0, y: size.height))
-        diagonal.addLine(to: CGPoint(x: size.width, y: 0))
-        ctx.stroke(
-          diagonal, with: .color(.secondary.opacity(0.3)),
-          style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-        var line = Path()
-        for (i, p) in interpolated.enumerated() {
-          let v = CGPoint(x: p[0] * size.width, y: (1 - p[1]) * size.height)
-          if i == 0 { line.move(to: v) } else { line.addLine(to: v) }
-        }
-        ctx.stroke(line, with: .color(tint), lineWidth: 2)
-        for p in points {
+      ZStack(alignment: .topLeading) {
+        Canvas { ctx, size in
+          let plot = plotRect(for: size)
           ctx.fill(
-            Path(
-              ellipseIn: CGRect(
-                x: p[0] * size.width - 4, y: (1 - p[1]) * size.height - 4, width: 8, height: 8)),
-            with: .color(tint))
+            Path(roundedRect: plot, cornerRadius: 8),
+            with: .color(Color(nsColor: .textBackgroundColor)))
+          var grid = Path()
+          for i in 1...3 {
+            let f = Double(i) / 4
+            grid.move(to: CGPoint(x: plot.minX + plot.width * f, y: plot.minY))
+            grid.addLine(to: CGPoint(x: plot.minX + plot.width * f, y: plot.maxY))
+            grid.move(to: CGPoint(x: plot.minX, y: plot.minY + plot.height * f))
+            grid.addLine(to: CGPoint(x: plot.maxX, y: plot.minY + plot.height * f))
+          }
+          ctx.stroke(grid, with: .color(.secondary.opacity(0.18)), lineWidth: 1)
+          var diagonal = Path()
+          diagonal.move(to: CGPoint(x: plot.minX, y: plot.maxY))
+          diagonal.addLine(to: CGPoint(x: plot.maxX, y: plot.minY))
+          ctx.stroke(
+            diagonal, with: .color(.secondary.opacity(0.3)),
+            style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+          var line = Path()
+          for (i, p) in interpolated.enumerated() {
+            let v = canvasPoint(p, in: size)
+            if i == 0 { line.move(to: v) } else { line.addLine(to: v) }
+          }
+          ctx.stroke(line, with: .color(tint), lineWidth: 2)
+          for (idx, p) in points.enumerated() {
+            let c = canvasPoint(p, in: size)
+            let radius: CGFloat = active == idx ? 5.5 : 4.5
+            let dot = Path(
+              ellipseIn: CGRect(x: c.x - radius, y: c.y - radius, width: radius * 2, height: radius * 2))
+            ctx.fill(dot, with: .color(tint))
+            ctx.stroke(dot, with: .color(.white.opacity(0.9)), lineWidth: 1.4)
+          }
+        }
+        if let idx = active, points.indices.contains(idx) {
+          let p = points[idx]
+          Text("输入 \(Int((p[0] * 255).rounded())) · 输出 \(Int((p[1] * 255).rounded()))")
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.ultraThinMaterial, in: Capsule())
+            .padding(.leading, pad + 6)
+            .padding(.top, pad + 6)
+            .allowsHitTesting(false)
         }
       }
       .contentShape(Rectangle())
       .gesture(
         DragGesture(minimumDistance: 0).onChanged { v in
           var ps = points
-          let x = min(1, max(0, v.location.x / g.size.width))
-          let y = min(1, max(0, 1 - v.location.y / g.size.height))
+          let pt = normalizedPoint(v.location, in: g.size)
           if active == nil {
             if let i = ps.indices.min(by: {
               distance(ps[$0], v.startLocation, g.size) < distance(ps[$1], v.startLocation, g.size)
-            }), distance(ps[i], v.startLocation, g.size) < 18 {
+            }), distance(ps[i], v.startLocation, g.size) < 20 {
               active = i
             } else {
-              ps.append([x, y])
-              ps.sort { $0[0] < $1[0] }
-              active = ps.firstIndex(of: [x, y])
+              let start = normalizedPoint(v.startLocation, in: g.size)
+              let candidateX = start[0]
+              if !ps.contains(where: { abs($0[0] - candidateX) < 0.01 }) {
+                ps.append(start)
+                ps.sort { $0[0] < $1[0] }
+                active = ps.firstIndex(of: start)
+              } else if let nearest = ps.indices.min(by: { abs(ps[$0][0] - candidateX) < abs(ps[$1][0] - candidateX) }) {
+                active = nearest
+              }
             }
           }
           guard let i = active, ps.indices.contains(i) else { return }
-          let low = i == 0 ? 0 : ps[i - 1][0] + 0.005
-          let high = i == ps.count - 1 ? 1 : ps[i + 1][0] - 0.005
-          ps[i] = [i == 0 ? 0 : i == ps.count - 1 ? 1 : min(high, max(low, x)), y]
+          ps[i] = CurveEditor.clampPoint(pt, at: i, in: ps)
           value = .array(ps.map { .doubles($0) })
         }.onEnded { _ in active = nil }
       )
@@ -87,14 +135,22 @@ struct CurveEditor: View {
           var ps = points
           if let i = ps.indices.min(by: {
             distance(ps[$0], v.location, g.size) < distance(ps[$1], v.location, g.size)
-          }), i > 0, i < ps.count - 1, distance(ps[i], v.location, g.size) < 20 {
-            ps.remove(at: i)
-            value = .array(ps.map { .doubles($0) })
+          }), distance(ps[i], v.location, g.size) < 20 {
+            if i > 0, i < ps.count - 1 {
+              ps.remove(at: i)
+              value = .array(ps.map { .doubles($0) })
+            } else if i == 0 {
+              ps[0] = [0, 0]
+              value = .array(ps.map { .doubles($0) })
+            } else if i == ps.count - 1 {
+              ps[i] = [1, 1]
+              value = .array(ps.map { .doubles($0) })
+            }
           }
         }
       )
       .accessibilityLabel("\(channel) 色调曲线，拖动控制点调整")
-    }.padding(6)
+    }
   }
   private var interpolated: [[Double]] {
     let p = points
@@ -141,6 +197,7 @@ struct CurveEditor: View {
     }
   }
   private func distance(_ p: [Double], _ q: CGPoint, _ size: CGSize) -> Double {
-    hypot(p[0] * size.width - q.x, (1 - p[1]) * size.height - q.y)
+    let c = canvasPoint(p, in: size)
+    return hypot(c.x - q.x, c.y - q.y)
   }
 }

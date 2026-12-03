@@ -321,3 +321,184 @@ def calibrate_roll_base(frame_samples):
         rejected_count=rejected,
         warnings=warnings,
     )
+
+
+def analyze_darkroom_tone(lin, params, neutral_bw_positive=True):
+    """Adaptive darkroom auto-tone engine for B&W negatives, positive/reversal slides, and HDR frames.
+
+    Measures the true linear transmittance dynamic range (EV span) and baseline positive
+    luminance quantiles inside the cropped interior, then computes explainable darkroom
+    adjustments (black/white points, gamma, contrast, filmic_rolloff, exposure, highlights,
+    shadows, whites, blacks in NegativeMaster's native -100..+100 tone_adjust units).
+    """
+    import argparse
+    p = dict(params or {})
+    mode = str(p.get("mode", "color") or "color").lower()
+
+    # Build a clean baseline namespace (reset finishing sliders so measurements reflect raw film density)
+    base_p = dict(p)
+    base_p.update(
+        exposure=0.0, highlights=0.0, shadows=0.0, whites=0.0, blacks=0.0,
+        filmic_rolloff=0.0, contrast=0.08, black_pct=0.5, white_pct=99.7,
+        gamma=(2.15 if mode == "positive" else 1.52 if mode == "bw" else float(p.get("gamma", 1.8) or 1.8)),
+    )
+    if mode == "positive":
+        base_p["wb"] = "none"
+
+    ns = argparse.Namespace(**base_p)
+    # Measure linear dynamic range inside the oriented & cropped interior
+    lin_o = decast.orient_image(lin, int(p.get("rotate", 0) or 0), str(p.get("flip", "none") or "none"))
+    cr = p.get("crop_rect")
+    if cr and isinstance(cr, (list, tuple)) and len(cr) == 4:
+        h, w = lin_o.shape[:2]
+        xa = max(0, min(w - 1, int(round(min(cr[0], cr[2]) * w))))
+        xb = max(xa + 1, min(w, int(round(max(cr[0], cr[2]) * w))))
+        ya = max(0, min(h - 1, int(round(min(cr[1], cr[3]) * h))))
+        yb = max(ya + 1, min(h, int(round(max(cr[1], cr[3]) * h))))
+        interior_lin = lin_o[ya:yb, xa:xb]
+    else:
+        interior_lin = lin_o
+
+    sv_lin = decast.stats_view(np.clip(interior_lin, 1e-6, 1.0), 512) @ decast.LUMA_W
+    l01, l99 = [float(v) for v in np.percentile(sv_lin, [1.0, 99.0])]
+    ev_span = float(np.log2(max(l99, 1e-5) / max(l01, 1e-5)))
+
+    pos0 = decast.convert_negative(lin, ns)
+    lum0 = decast.stats_view(pos0, 512) @ decast.LUMA_W
+    p2, p10, p50, p90, p98 = [float(v) for v in np.percentile(lum0, [2, 10, 50, 90, 98])]
+
+    notes = []
+    patch = {}
+
+    if mode == "positive":
+        gamma = 2.15
+        contrast = 0.14
+        black_pct = 0.5
+        white_pct = 99.8
+        exposure = 0.0
+        highlights = -24.0
+        shadows = 26.0
+        whites = 6.0
+        blacks = -10.0
+        filmic = 0.26
+
+        # Wide HDR slide (sunburst, backlit corridor, night lamp) -> stronger highlight protection + shadow lift
+        if ev_span >= 4.2 or (p90 > 0.85 and p50 < 0.30):
+            gamma = 2.22
+            highlights = -34.0
+            shadows = 42.0
+            exposure = 0.12 if p50 < 0.25 else 0.04
+            filmic = 0.32
+            notes.append("大光比正片高光回收+暗部提亮")
+        # Hazy / lifted shadows daylight slide (p2 > 0.10)
+        if p2 > 0.10:
+            black_pct = min(1.3, round(0.6 + (p2 - 0.08) * 5.0, 2))
+            blacks = round(max(-32.0, -10.0 - (p2 - 0.08) * 160.0), 1)
+            contrast = min(0.20, round(contrast + 0.04, 2))
+            exposure = round(exposure - min(0.18, (p2 - 0.08) * 1.2), 2)
+            gamma = min(gamma, 2.08)
+            notes.append("压实黑场去灰雾")
+        # Low-key night slide where speculars stay muted
+        if p50 < 0.16 and p98 < 0.88:
+            exposure = round(min(0.30, exposure + 0.18), 2)
+            whites = 14.0
+            shadows = max(shadows, 40.0)
+            notes.append("低调夜景提亮中间调与高光")
+
+        patch = dict(
+            mode="positive",
+            wb="none",
+            gamma=round(gamma, 2),
+            contrast=round(contrast, 2),
+            black_pct=round(black_pct, 2),
+            white_pct=round(white_pct, 2),
+            exposure=round(exposure, 2),
+            highlights=round(highlights, 1),
+            shadows=round(shadows, 1),
+            whites=round(whites, 1),
+            blacks=round(blacks, 1),
+            filmic_rolloff=round(filmic, 2),
+        )
+        if neutral_bw_positive:
+            patch["saturation"] = 0.0
+            notes.append("中性纯黑白")
+    else:
+        # B&W Negative (or color negative tone refinement)
+        gamma = 1.50 if mode == "bw" else float(p.get("gamma", 1.75) or 1.75)
+        contrast = 0.15 if mode == "bw" else 0.10
+        black_pct = 0.6
+        white_pct = 99.8
+        exposure = 0.0
+        highlights = -22.0
+        shadows = 20.0
+        whites = 6.0
+        blacks = -10.0
+        filmic = 0.28
+
+        # 1) Hazy / veiled frame with lifted blacks (p2 > 0.09)
+        if p2 > 0.09:
+            black_pct = min(1.8, round(0.6 + (p2 - 0.08) * 6.0, 2))
+            blacks = round(max(-38.0, -10.0 - (p2 - 0.08) * 150.0), 1)
+            contrast = min(0.22, round(contrast + min(0.07, (p2 - 0.08) * 0.45), 2))
+            exposure = round(exposure - min(0.22, (p2 - 0.08) * 1.1), 2)
+            gamma = round(max(1.40, gamma - 0.06), 2)
+            notes.append("沉黑场去灰雾")
+
+        # 2) Overexposed / flash / light-leak highlight protection (p90 > 0.90 or p50 > 0.66)
+        if p90 > 0.90 or p50 > 0.66:
+            highlights = round(max(-45.0, highlights - 16.0), 1)
+            filmic = min(0.42, round(filmic + 0.08, 2))
+            exposure = round(exposure - min(0.24, max(0.0, (p50 - 0.58) * 0.9)), 2)
+            white_pct = 99.85
+            notes.append("高光柔化保护")
+
+        # 3) Dark indoor / backlit silhouette (p50 < 0.30)
+        if p50 < 0.30 and p2 < 0.12:
+            shadows = round(min(45.0, shadows + (0.30 - p50) * 120.0), 1)
+            exposure = round(exposure + min(0.32, (0.30 - p50) * 1.1), 2)
+            gamma = round(min(1.64, gamma + 0.08), 2)
+            notes.append("暗部细节提亮")
+
+        # 4) Small bright specular lamp squashing overall whites (p98 < 0.80 while p50 < 0.35)
+        if p98 < 0.80 and p50 < 0.35:
+            white_pct = 99.1
+            whites = 16.0
+            exposure = round(min(0.36, exposure + 0.14), 2)
+            notes.append("释放纸白防小光源压暗")
+        elif p98 < 0.90 and p90 < 0.86:
+            whites = round(min(16.0, whites + (0.92 - p98) * 90.0), 1)
+
+        if ev_span >= 4.0:
+            filmic = max(filmic, 0.30)
+            highlights = min(highlights, -28.0)
+
+        patch = dict(
+            gamma=round(gamma, 2),
+            contrast=round(contrast, 2),
+            black_pct=round(black_pct, 2),
+            white_pct=round(white_pct, 2),
+            exposure=round(exposure, 2),
+            highlights=round(highlights, 1),
+            shadows=round(shadows, 1),
+            whites=round(whites, 1),
+            blacks=round(blacks, 1),
+            filmic_rolloff=round(filmic, 2),
+        )
+
+    # Closed-loop check on the resulting preview luminance
+    trial_p = dict(p, **patch)
+    pos1 = decast.convert_negative(lin, argparse.Namespace(**trial_p))
+    lum1 = decast.stats_view(pos1, 512) @ decast.LUMA_W
+    q1 = [round(float(v), 3) for v in np.percentile(lum1, [2, 50, 98])]
+
+    return dict(
+        ok=True,
+        mode=mode,
+        patch=patch,
+        summary=" · ".join(notes) if notes else "均衡银盐暗房影调",
+        metrics=dict(
+            ev_span=round(ev_span, 2),
+            before_q=[round(p2, 3), round(p50, 3), round(p98, 3)],
+            after_q=q1,
+        ),
+    )

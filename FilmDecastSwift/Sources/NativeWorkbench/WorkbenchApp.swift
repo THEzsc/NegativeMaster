@@ -34,7 +34,7 @@ import SwiftUI
           "s", modifiers: [.command, .shift]
         ).disabled(state.sheetSelection.isEmpty || state.busy)
         Button("导出…") { if state.workspace == .develop { state.showDevelopExport = true } else { state.exportCurrent() } }.keyboardShortcut("e").disabled(
-          state.busy
+          state.busy || state.workspace == .capture
             || (state.workspace == .develop ? state.preview == nil : state.workspace == .sheet ? state.sheetImage == nil : !state.archive.loaded))
       }
       CommandGroup(after: .importExport) {
@@ -44,9 +44,9 @@ import SwiftUI
       }
       CommandGroup(replacing: .undoRedo) {
         Button("撤销", action: state.undo).keyboardShortcut("z").disabled(
-          !state.canUndo || state.busy || state.workspace == .archive)
+          !state.canUndo || state.busy || state.workspace == .archive || state.workspace == .capture)
         Button("重做", action: state.redo).keyboardShortcut("z", modifiers: [.command, .shift])
-          .disabled(!state.canRedo || state.busy || state.workspace == .archive)
+          .disabled(!state.canRedo || state.busy || state.workspace == .archive || state.workspace == .capture)
       }
       CommandGroup(replacing: .help) { Button("NegativeMaster 使用说明") { state.showHelp = true } }
       CommandMenu("照片") {
@@ -55,7 +55,12 @@ import SwiftUI
         Button("水平镜像", action: { state.mirror("h") }).disabled(state.selected == nil || state.workspace != .develop)
         Button("自动裁剪与校平", action: state.autoCrop).disabled(state.selected == nil || state.busy || state.workspace != .develop)
         Button("整卷自动裁剪…") { state.presentRollAutomation("crop") }.disabled(state.photos.isEmpty || state.busy || state.workspace != .develop)
+        Button("整卷智能扶正与镜像（Vision）…") { state.presentRollAutomation("vision_orient") }.disabled(state.photos.isEmpty || state.busy || state.workspace != .develop)
+        Button("整卷暗房自动影调…") { state.presentRollAutomation("darkroom_tone") }.disabled(state.photos.isEmpty || state.busy || state.workspace != .develop)
         Button("整卷逐张 Gamma 分析…") { state.presentRollAutomation("gamma") }.disabled(state.photos.isEmpty || state.busy || state.workspace != .develop)
+        Divider()
+        Button("整卷智能分组与批量 HDR 合成…") { state.presentHDRBatchSheet() }.disabled(!state.ready || state.busy)
+        Button("生成整卷质检接触印相") { state.generateQCContactSheet() }.disabled(state.filteredPhotos.isEmpty || state.busy || state.workspace != .develop)
         Button("裁剪与微量旋转", action: state.beginCrop).keyboardShortcut("c", modifiers: [.command, .option])
           .disabled(state.selected == nil || state.workspace != .develop)
         Button("生成缩略图", action: state.generateThumbnails).disabled(state.photos.isEmpty)
