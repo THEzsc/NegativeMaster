@@ -496,21 +496,35 @@ def tone_adjust(P, exposure=0.0, highlights=0.0, shadows=0.0,
         out *= Y2[..., None]
         np.clip(out, zero, one, out=out)
 
-    # 白场/黑场：按通道 levels 重映射（能真正抬起纯黑/拉爆纯白）
+    # 白场/黑场：白场按通道 levels 重映射；黑场 >0 做褪色抬黑，
+    # 黑场 <0 采用平滑银盐暗部趾部曲线 y = x^(1 + 2.2*|b|*(1-x)^2)，
+    # 严格单调递增，压实暗部的同时永不把低亮度黑阶硬截断成死黑 0。
     w0 = 0.30 * w
-    b0 = 0.30 * b
     if abs(w0) >= 1e-4:
         if w0 > 0:
             out *= np.float32(1.0 / max(1.0 - w0, 0.1))
         else:
             out *= np.float32(1.0 + w0)
-    if abs(b0) >= 1e-4:
-        if b0 > 0:
+        np.clip(out, zero, one, out=out)
+    b0 = 0.30 * b
+    if abs(b) >= 1e-3:
+        if b > 0:
             out *= np.float32(1.0 - b0)
             out += np.float32(b0)
         else:
-            out += np.float32(b0)
-            out *= np.float32(1.0 / (1.0 + b0))
+            alpha = 2.2 * (-b)
+            n_lut = 1024
+            xs = np.linspace(0.0, 1.0, n_lut + 1, dtype=np.float64)
+            ys = np.empty_like(xs)
+            ys[0] = 0.0
+            xp = xs[1:]
+            ys[1:] = np.power(xp, 1.0 + alpha * (1.0 - xp) ** 2)
+            lut = ys.astype(np.float32)
+            pos = out * np.float32(n_lut)
+            idx = pos.astype(np.int32)
+            np.minimum(idx, n_lut - 1, out=idx)
+            frac = pos - idx.astype(np.float32)
+            out = lut[idx] + frac * (lut[idx + 1] - lut[idx])
     np.clip(out, zero, one, out=out)
     return out
 

@@ -811,24 +811,47 @@ public final class NegativeEngine {
             clip01(&P)
         }
 
-        // 白场/黑场：按通道 levels 重映射（能真正抬起纯黑/拉爆纯白）
+        // 白场/黑场：白场按通道 levels 重映射；黑场 >0 做褪色抬黑，
+        // 黑场 <0 采用平滑银盐暗部趾部曲线 y = x^(1 + 2.2*|b|*(1-x)^2)（对齐 decast.py），
+        // 严格单调递增，压实暗部的同时永不把低亮度黑阶硬截断成死黑 0。
         let w0 = 0.30 * w
-        let b0 = 0.30 * b
         if abs(w0) >= 1e-4 {
             var scale = w0 > 0 ? 1.0 / max(1 - w0, 0.1) : (1 + w0)
             P.withUnsafeMutableBufferPointer { buf in
                 vDSP_vsmul(buf.baseAddress!, 1, &scale, buf.baseAddress!, 1,
                            vDSP_Length(buf.count))
             }
+            clip01(&P)
         }
-        if abs(b0) >= 1e-4 {
-            var scale: Float
-            var offset: Float
-            if b0 > 0 { scale = 1 - b0; offset = b0 }           // out = b0 + out*(1-b0)
-            else { scale = 1.0 / (1 + b0); offset = b0 / (1 + b0) } // out = (out+b0)/(1+b0)
-            P.withUnsafeMutableBufferPointer { buf in
-                vDSP_vsmsa(buf.baseAddress!, 1, &scale, &offset, buf.baseAddress!, 1,
-                           vDSP_Length(buf.count))
+        let b0 = 0.30 * b
+        if abs(b) >= 1e-3 {
+            if b > 0 {
+                var scale = 1 - b0
+                var offset = b0
+                P.withUnsafeMutableBufferPointer { buf in
+                    vDSP_vsmsa(buf.baseAddress!, 1, &scale, &offset, buf.baseAddress!, 1,
+                               vDSP_Length(buf.count))
+                }
+            } else {
+                let alpha = 2.2 * Double(-b)
+                let nLut = 1024
+                var lut = [Float](repeating: 0, count: nLut + 1)
+                lut[0] = 0
+                for k in 1...nLut {
+                    let x = Double(k) / Double(nLut)
+                    let om = 1.0 - x
+                    lut[k] = Float(pow(x, 1.0 + alpha * om * om))
+                }
+                let fN = Float(nLut)
+                P.withUnsafeMutableBufferPointer { buf in
+                    for i in 0..<buf.count {
+                        let v = min(max(buf[i], 0), 1)
+                        let pos = v * fN
+                        let idx = min(Int(pos), nLut - 1)
+                        let frac = pos - Float(idx)
+                        buf[i] = lut[idx] + frac * (lut[idx + 1] - lut[idx])
+                    }
+                }
             }
         }
         clip01(&P)

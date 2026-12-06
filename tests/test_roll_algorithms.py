@@ -108,6 +108,20 @@ class RollAlgorithmsTests(unittest.TestCase):
             self.assertTrue(out.is_file())
             self.assertGreater(out.stat().st_size, 1500)
 
+    def test_tone_adjust_blacks_smooth_toe_preserves_shadow_gradations(self):
+        # Negative blacks must deepen deep shadows smoothly without hard-clipping 0.02..0.10 to 0.
+        ramp = np.array([[[0.0, 0.0, 0.0], [0.02, 0.02, 0.02], [0.05, 0.05, 0.05],
+                          [0.10, 0.10, 0.10], [0.50, 0.50, 0.50], [1.0, 1.0, 1.0]]], dtype=np.float32)
+        out = decast.tone_adjust(ramp, blacks=-40.0)[0, :, 0]
+        self.assertAlmostEqual(float(out[0]), 0.0, places=6)
+        self.assertAlmostEqual(float(out[5]), 1.0, places=6)
+        # Strictly preserves all dark shadow gradations (> 0 and strictly monotonic)
+        self.assertGreater(float(out[1]), 0.0001)
+        self.assertGreater(float(out[2]), 0.003)
+        self.assertLess(float(out[1]), float(out[2]))
+        self.assertLess(float(out[2]), float(out[3]))
+        self.assertLess(float(out[3]), 0.10)  # actually darkened
+
 
 if __name__ == "__main__":
     unittest.main()

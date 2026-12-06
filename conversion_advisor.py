@@ -373,8 +373,8 @@ def analyze_darkroom_tone(lin, params, neutral_bw_positive=True):
     if mode == "positive":
         gamma = 2.15
         contrast = 0.14
-        black_pct = 0.5
-        white_pct = 99.8
+        black_pct = 0.08
+        white_pct = 99.85
         exposure = 0.0
         highlights = -24.0
         shadows = 26.0
@@ -392,8 +392,8 @@ def analyze_darkroom_tone(lin, params, neutral_bw_positive=True):
             notes.append("大光比正片高光回收+暗部提亮")
         # Hazy / lifted shadows daylight slide (p2 > 0.10)
         if p2 > 0.10:
-            black_pct = min(1.3, round(0.6 + (p2 - 0.08) * 5.0, 2))
-            blacks = round(max(-32.0, -10.0 - (p2 - 0.08) * 160.0), 1)
+            black_pct = min(0.25, round(0.08 + (p2 - 0.08) * 1.2, 2))
+            blacks = round(max(-36.0, -10.0 - (p2 - 0.08) * 160.0), 1)
             contrast = min(0.20, round(contrast + 0.04, 2))
             exposure = round(exposure - min(0.18, (p2 - 0.08) * 1.2), 2)
             gamma = min(gamma, 2.08)
@@ -426,8 +426,8 @@ def analyze_darkroom_tone(lin, params, neutral_bw_positive=True):
         # B&W Negative (or color negative tone refinement)
         gamma = 1.50 if mode == "bw" else float(p.get("gamma", 1.75) or 1.75)
         contrast = 0.15 if mode == "bw" else 0.10
-        black_pct = 0.6
-        white_pct = 99.8
+        black_pct = 0.08
+        white_pct = 99.85
         exposure = 0.0
         highlights = -22.0
         shadows = 20.0
@@ -437,8 +437,8 @@ def analyze_darkroom_tone(lin, params, neutral_bw_positive=True):
 
         # 1) Hazy / veiled frame with lifted blacks (p2 > 0.09)
         if p2 > 0.09:
-            black_pct = min(1.8, round(0.6 + (p2 - 0.08) * 6.0, 2))
-            blacks = round(max(-38.0, -10.0 - (p2 - 0.08) * 150.0), 1)
+            black_pct = min(0.25, round(0.08 + (p2 - 0.08) * 1.2, 2))
+            blacks = round(max(-40.0, -10.0 - (p2 - 0.08) * 160.0), 1)
             contrast = min(0.22, round(contrast + min(0.07, (p2 - 0.08) * 0.45), 2))
             exposure = round(exposure - min(0.22, (p2 - 0.08) * 1.1), 2)
             gamma = round(max(1.40, gamma - 0.06), 2)

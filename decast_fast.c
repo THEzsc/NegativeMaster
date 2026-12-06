@@ -191,10 +191,21 @@ void decast_finishing_pointwise(
     const float *filmic_lut, int filmic_n, float filmic_desat
 ) {
     const float w0_mul = (w0 > 0.0f) ? (1.0f / fmaxf(1.0f - w0, 0.1f)) : (1.0f + w0);
-    const float b0_inv = (b0 < 0.0f) ? (1.0f / (1.0f + b0)) : (1.0f - b0);
+    const float b0_inv = (b0 > 0.0f) ? (1.0f - b0) : 1.0f;
     const int do_ev_hs = (fabsf(ev_gain - 1.0f) >= 1e-4f || fabsf(hi_k) >= 1e-3f || fabsf(sh_k) >= 1e-3f);
     const int do_w0 = fabsf(w0) >= 1e-4f;
-    const int do_b0 = fabsf(b0) >= 1e-4f;
+    const int do_b0 = fabsf(b0) >= 3e-4f;
+    float toe_lut[1025];
+    if (do_b0 && b0 < 0.0f) {
+        const double alpha = (2.2 / 0.30) * (double)(-b0);
+        toe_lut[0] = 0.0f;
+        for (int k = 1; k <= 1024; ++k) {
+            double x = (double)k / 1024.0;
+            double om = 1.0 - x;
+            toe_lut[k] = (float)pow(x, 1.0 + alpha * om * om);
+        }
+    }
+    const float *toe_ptr = toe_lut;
     const int do_sat = fabsf(sat - 1.0f) >= 1e-3f;
     const int do_vib = fabsf(vib2) >= 2e-3f;
     const int do_filmic = (filmic_lut != NULL && filmic_n > 1);
@@ -231,7 +242,9 @@ void decast_finishing_pointwise(
                     b = clampf(b * ratio, 0.0f, 1.0f);
                 }
                 if (do_w0) {
-                    r *= w0_mul; g *= w0_mul; b *= w0_mul;
+                    r = clampf(r * w0_mul, 0.0f, 1.0f);
+                    g = clampf(g * w0_mul, 0.0f, 1.0f);
+                    b = clampf(b * w0_mul, 0.0f, 1.0f);
                 }
                 if (do_b0) {
                     if (b0 > 0.0f) {
@@ -239,9 +252,17 @@ void decast_finishing_pointwise(
                         g = b0 + g * b0_inv;
                         b = b0 + b * b0_inv;
                     } else {
-                        r = (r + b0) * b0_inv;
-                        g = (g + b0) * b0_inv;
-                        b = (b + b0) * b0_inv;
+                        float pr = clampf(r, 0.0f, 1.0f) * 1024.0f;
+                        int ir = (int)pr; if (ir > 1023) ir = 1023;
+                        r = toe_ptr[ir] + (pr - (float)ir) * (toe_ptr[ir + 1] - toe_ptr[ir]);
+
+                        float pg = clampf(g, 0.0f, 1.0f) * 1024.0f;
+                        int ig = (int)pg; if (ig > 1023) ig = 1023;
+                        g = toe_ptr[ig] + (pg - (float)ig) * (toe_ptr[ig + 1] - toe_ptr[ig]);
+
+                        float pb = clampf(b, 0.0f, 1.0f) * 1024.0f;
+                        int ib = (int)pb; if (ib > 1023) ib = 1023;
+                        b = toe_ptr[ib] + (pb - (float)ib) * (toe_ptr[ib + 1] - toe_ptr[ib]);
                     }
                 }
                 r = clampf(r, 0.0f, 1.0f);
